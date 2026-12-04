@@ -303,7 +303,9 @@ static void draw_sprites(const Sprite *s, int ns)
 
 void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots, int ndots, const Sprite *s, int ns)
 {
+	static u32 gframe_id = 0; gframe_id++;
 	sframe = (sframe + 1) % FRAME_BUFFER_COUNT; scursor = 0; cur_prog = 0;
+	rsxSetWriteCommandLabel(context, 70, (gframe_id << 8) | 0x01u);
 	set_env();
 	rsxSetClearColor(context, 0x03060D);
 	rsxSetClearDepthStencil(context, 0xffff);
@@ -315,6 +317,7 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 
 	/* 1. background: stars + atmosphere glow */
 	draw_sprites(bg, nbg);
+	rsxSetWriteCommandLabel(context, 70, (gframe_id << 8) | 0x02u);
 
 	RG_STAGE(20);
 	/* 2. globe */
@@ -345,6 +348,7 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 
 	}
 	RG_STAGE(21);
+	rsxSetWriteCommandLabel(context, 70, (gframe_id << 8) | 0x03u);
 	/* 3. station dots */
 	draw_sprites(dots, ndots);
 	{
@@ -353,6 +357,8 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 	}
 
 	RG_STAGE(22);
+	rsxSetWriteCommandLabel(context, 70, (gframe_id << 8) | 0x04u);
 	/* 4. UI layer + dynamic sprites */
 	draw_sprites(s, ns);
+	rsxSetWriteCommandLabel(context, 70, (gframe_id << 8) | 0x05u);
 }

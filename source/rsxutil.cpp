@@ -38,6 +38,7 @@ static u32 sLabelVal = 1;
 static volatile u32 fbOnDisplay = 0;
 static volatile u32 fbFlipped = 0;
 static volatile bool fbOnFlip = false;
+static volatile u8 prepQid[FRAME_BUFFER_COUNT];
 static sys_event_queue_t flipEventQueue;
 static sys_event_port_t flipEventPort;
 static gcmSurface sf;
@@ -58,9 +59,9 @@ static void vblankHandler(const u32 head)
 {
 	(void)head;
 	u32 data = *((vu32 *)gcmGetLabelAddress(GCM_PREPARED_BUFFER_INDEX));
-	u32 bufferToFlip = (data >> 8);
-	u32 indexToFlip = (data & 0x07);
+	u32 bufferToFlip = (data >> 8) & 0xff;
 	if (!fbOnFlip && bufferToFlip != fbOnDisplay && bufferToFlip < FRAME_BUFFER_COUNT) {
+		u32 indexToFlip = prepQid[bufferToFlip] & 0x07;
 		if (gcmSetFlipImmediate(indexToFlip) == 0) {
 			fbFlipped = bufferToFlip;
 			fbOnFlip = true;
@@ -73,16 +74,27 @@ static void syncPPUGPU()
 {
 	vu32 *label = (vu32 *)gcmGetLabelAddress(GCM_PREPARED_BUFFER_INDEX);
 	int warns = 0;
-	while (((curr_fb + FRAME_BUFFER_COUNT - ((*label) >> 8)) % FRAME_BUFFER_COUNT) > MAX_BUFFER_QUEUE_SIZE) {
+	while (((curr_fb + FRAME_BUFFER_COUNT - (((*label) >> 8) & 0xff)) % FRAME_BUFFER_COUNT) > MAX_BUFFER_QUEUE_SIZE) {
 		sys_event_t event;
 		s32 rc = sysEventQueueReceive(flipEventQueue, &event, 1000000);
 		sysEventQueueDrain(flipEventQueue);
-		if (rc != 0 && warns < 5) {
+		if (rc != 0 && warns < 3) {
 			warns++;
 			gcmControlRegister volatile *ctrl = gcmGetControlRegister();
-			rg_log("syncPPUGPU >1s: curr=%u prep=%u disp=%u onFlip=%d get=%08x put=%08x",
-			       curr_fb, (*label) >> 8, fbOnDisplay, (int)fbOnFlip,
-			       ctrl ? ctrl->get : 0, ctrl ? ctrl->put : 0);
+			u32 boff = 0, coff = 0, eoff = 0;
+			if (context) {
+				rsxAddressToOffset(context->begin, &boff);
+				rsxAddressToOffset(context->current, &coff);
+				rsxAddressToOffset(context->end, &eoff);
+			}
+			u32 l70 = *((vu32 *)gcmGetLabelAddress(70));
+			u32 b0 = *((vu32 *)gcmGetLabelAddress(GCM_BUFFER_STATUS_INDEX + 0));
+			u32 b1 = *((vu32 *)gcmGetLabelAddress(GCM_BUFFER_STATUS_INDEX + 1));
+			u32 b2 = *((vu32 *)gcmGetLabelAddress(GCM_BUFFER_STATUS_INDEX + 2));
+			rg_log("syncPPUGPU >1s: curr=%u prep=%08x disp=%u onFlip=%d get=%08x put=%08x ref=%08x | b=%08x c=%08x e=%08x | pass=%08x st=%u,%u,%u",
+			       curr_fb, *label, fbOnDisplay, (int)fbOnFlip,
+			       ctrl ? ctrl->get : 0, ctrl ? ctrl->put : 0, ctrl ? ctrl->ref : 0,
+			       boff, coff, eoff, l70, b0, b1, b2);
 		}
 	}
 }
@@ -148,8 +160,11 @@ void init_screen(void *host_addr, u32 size)
 	fbOnDisplay = 0;
 	fbFlipped = 0;
 	fbOnFlip = false;
-	for (u32 i = 0; i < FRAME_BUFFER_COUNT; i++)
+	for (u32 i = 0; i < FRAME_BUFFER_COUNT; i++) {
 		*((vu32 *)gcmGetLabelAddress(GCM_BUFFER_STATUS_INDEX + i)) = BUFFER_IDLE;
+		prepQid[i] = 0;
+	}
+	*((vu32 *)gcmGetLabelAddress(70)) = 0;
 	*((vu32 *)gcmGetLabelAddress(GCM_PREPARED_BUFFER_INDEX)) = (fbOnDisplay << 8);
 	*((vu32 *)gcmGetLabelAddress(GCM_BUFFER_STATUS_INDEX + fbOnDisplay)) = BUFFER_BUSY;
 
@@ -189,11 +204,14 @@ void init_screen(void *host_addr, u32 size)
 
 void flip()
 {
+	rsxSetWriteCommandLabel(context, 70, 0xF0000006u | (curr_fb << 8));
 	s32 qid = (s32)gcmSetPrepareFlip(context, curr_fb);
 	while (qid < 0) {
 		usleep(100);
 		qid = (s32)gcmSetPrepareFlip(context, curr_fb);
 	}
+	prepQid[curr_fb] = (u8)qid;
+	__sync_synchronize();
 
 	rsxSetWriteBackendLabel(context, GCM_PREPARED_BUFFER_INDEX, ((curr_fb << 8) | (u32)qid));
 	rsxFlushBuffer(context);
