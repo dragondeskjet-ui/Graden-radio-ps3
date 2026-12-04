@@ -82,39 +82,64 @@ void gfx_rrect(int x, int y, int w, int h, int r, u32 rgb, int a)
 /* rounded rect with vertical gradient (colour and alpha) */
 void gfx_rrect_v(int x, int y, int w, int h, int r, u32 c0, int a0, u32 c1, int a1)
 {
+	if (!fb || w <= 0 || h <= 0) return;
 	if (r * 2 > h) r = h / 2;
 	if (r * 2 > w) r = w / 2;
+	int x0 = CX0 > 0 ? CX0 : 0, x1 = CX1 < W ? CX1 : W;
+	int y0 = CY0 > 0 ? CY0 : 0, y1 = CY1 < H ? CY1 : H;
+	int r0 = (c0 >> 16) & 255, g0 = (c0 >> 8) & 255, b0 = c0 & 255;
+	int dr = ((c1 >> 16) & 255) - r0, dg = ((c1 >> 8) & 255) - g0, db = (c1 & 255) - b0, da = a1 - a0;
 	for (int j = 0; j < h; j++) {
+		int py = y + j;
+		if (py < y0 || py >= y1) continue;
 		float t = h > 1 ? (float)j / (h - 1) : 0.f;
-		int ar = ((c0 >> 16) & 255) + (int)((((int)(c1 >> 16) & 255) - (int)((c0 >> 16) & 255)) * t);
-		int ag = ((c0 >> 8) & 255) + (int)((((int)(c1 >> 8) & 255) - (int)((c0 >> 8) & 255)) * t);
-		int ab = (c0 & 255) + (int)((((int)c1 & 255) - (int)(c0 & 255)) * t);
-		u32 c = ((u32)ar << 16) | ((u32)ag << 8) | (u32)ab;
-		int a = a0 + (int)((a1 - a0) * t);
+		u32 c = ((u32)(r0 + (int)(dr * t)) << 16) | ((u32)(g0 + (int)(dg * t)) << 8) | (u32)(b0 + (int)(db * t));
+		int a = a0 + (int)(da * t);
+		if (a <= 0) continue;
 		float dy = j < r ? r - j - 0.5f : (j >= h - r ? j - (h - r) + 0.5f : 0.f);
-		for (int i = 0; i < w; i++) {
-			int ca = a;
-			if (dy > 0.f) {
-				float dx = i < r ? r - i - 0.5f : (i >= w - r ? i - (w - r) + 0.5f : 0.f);
-				if (dx > 0.f) { float d = sqrtf(dx * dx + dy * dy) - r; ca = cov(d) * a / 255; }
+		u32 *row = fb + py * W;
+		if (dy <= 0.f) {
+			int ix0 = x > x0 ? x : x0, ix1 = x + w < x1 ? x + w : x1;
+			for (int px_ = ix0; px_ < ix1; px_++) row[px_] = blend(row[px_], c, a);
+		} else {
+			int llim = r < w ? r : w, rlim = w - r > llim ? w - r : llim;
+			for (int i = 0; i < llim; i++) {
+				int px_ = x + i; if (px_ < x0 || px_ >= x1) continue;
+				float dx = r - i - 0.5f, d = sqrtf(dx * dx + dy * dy) - r;
+				int ca = cov(d) * a / 255; if (ca) row[px_] = blend(row[px_], c, ca);
 			}
-			if (ca) px(x + i, y + j, c, ca);
+			int ix0 = x + llim > x0 ? x + llim : x0, ix1 = x + rlim < x1 ? x + rlim : x1;
+			for (int px_ = ix0; px_ < ix1; px_++) row[px_] = blend(row[px_], c, a);
+			for (int i = rlim; i < w; i++) {
+				int px_ = x + i; if (px_ < x0 || px_ >= x1) continue;
+				float dx = i - (w - r) + 0.5f, d = sqrtf(dx * dx + dy * dy) - r;
+				int ca = cov(d) * a / 255; if (ca) row[px_] = blend(row[px_], c, ca);
+			}
 		}
 	}
 }
 /* rounded rect outline */
 void gfx_rrect_stroke(int x, int y, int w, int h, int r, float th, u32 c, int a)
 {
+	if (!fb || w <= 0 || h <= 0 || a <= 0) return;
 	if (r * 2 > h) r = h / 2;
 	if (r * 2 > w) r = w / 2;
-	for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
-		float dx = i < r ? r - i - 0.5f : (i >= w - r ? i - (w - r) + 0.5f : 0.f);
+	int m = (int)ceilf(th + 1.5f);
+	if (r > m) m = r;
+	if (m * 2 > w) m = w / 2;
+	if (m * 2 > h) m = h / 2;
+	for (int j = 0; j < h; j++) {
 		float dy = j < r ? r - j - 0.5f : (j >= h - r ? j - (h - r) + 0.5f : 0.f);
-		float d;
-		if (dx > 0.f && dy > 0.f) d = r - sqrtf(dx * dx + dy * dy);
-		else { float ex = i + 0.5f < w - i - 0.5f ? i + 0.5f : w - i - 0.5f, ey = j + 0.5f < h - j - 0.5f ? j + 0.5f : h - j - 0.5f; d = ex < ey ? ex : ey; }
-		int cv = cov(fabsf(d - th / 2) - th / 2);
-		if (cv) px(x + i, y + j, c, cv * a / 255);
+		bool mid_y = (j >= m && j < h - m);
+		for (int i = 0; i < w; i++) {
+			if (mid_y && i == m) { i = w - m - 1; continue; }
+			float dx = i < r ? r - i - 0.5f : (i >= w - r ? i - (w - r) + 0.5f : 0.f);
+			float d;
+			if (dx > 0.f && dy > 0.f) d = r - sqrtf(dx * dx + dy * dy);
+			else { float ex = i + 0.5f < w - i - 0.5f ? i + 0.5f : w - i - 0.5f, ey = j + 0.5f < h - j - 0.5f ? j + 0.5f : h - j - 0.5f; d = ex < ey ? ex : ey; }
+			int cv = cov(fabsf(d - th / 2) - th / 2);
+			if (cv) px(x + i, y + j, c, cv * a / 255);
+		}
 	}
 }
 void gfx_circle(float cx, float cy, float r, u32 rgb, int a)

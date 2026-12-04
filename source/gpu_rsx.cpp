@@ -73,7 +73,7 @@ void gpu_upload(int slot, const u32 *argb, int w, int h)
 	Tex &t = T[slot];
 	if (!t.mem[0] || w != t.w || h != t.h) {
 		if (t.mem[0]) { rsxFree(t.mem[0]); if (t.dbl && t.mem[1]) rsxFree(t.mem[1]); t.mem[0] = t.mem[1] = NULL; }
-		tex_alloc(slot, w, h, slot == TEX_UI || slot == TEX_HUD || slot == TEX_TOAST);
+		tex_alloc(slot, w, h, slot == TEX_UI || slot == TEX_HUD || slot == TEX_TOAST || slot == TEX_HINT);
 	}
 	int dst = t.dbl ? t.cur ^ 1 : 0;
 	if (!t.mem[dst]) return;
@@ -142,6 +142,22 @@ static void build_globe_mesh()
 	rsxAddressToOffset(gverts, &gverts_off); rsxAddressToOffset(gidx, &gidx_off);
 }
 
+static void set_env()
+{
+	rsxSetColorMask(context, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
+	rsxSetColorMaskMrt(context, 0);
+	f32 scale[4] = { W * 0.5f, H * -0.5f, 0.5f, 0.f }, offset[4] = { W * 0.5f, H * 0.5f, 0.5f, 0.f };
+	rsxSetViewport(context, 0, 0, W, H, 0.f, 1.f, scale, offset);
+	rsxSetScissor(context, 0, 0, W, H);
+	for (int i = 0; i < 8; i++) rsxSetViewportClip(context, i, W, H);
+	rsxSetZMinMaxControl(context, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+	rsxSetShadeModel(context, GCM_SHADE_MODEL_SMOOTH);
+	rsxSetFrontFace(context, GCM_FRONTFACE_CCW);
+	rsxSetCullFaceEnable(context, GCM_FALSE);
+	rsxSetUserClipPlaneControl(context, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE,
+	                           GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE);
+}
+
 bool gpu_init(int w, int h)
 {
 	W = w; H = h;
@@ -169,6 +185,7 @@ bool gpu_init(int w, int h)
 		__sync_synchronize();
 		rsxAddressToOffset(qidx, &qidx_off);
 	}
+	set_env();
 	attrs_clear();
 	build_globe_mesh();
 	earth_lo = (u16 *)rsxMemalign(128, 64 * 64 * 2);
@@ -217,21 +234,6 @@ bool gpu_load_earth(const char *path)
 	return true;
 }
 
-static void set_env()
-{
-	rsxSetColorMask(context, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
-	rsxSetColorMaskMrt(context, 0);
-	f32 scale[4] = { W * 0.5f, H * -0.5f, 0.5f, 0.f }, offset[4] = { W * 0.5f, H * 0.5f, 0.5f, 0.f };
-	rsxSetViewport(context, 0, 0, W, H, 0.f, 1.f, scale, offset);
-	rsxSetScissor(context, 0, 0, W, H);
-	for (int i = 0; i < 8; i++) rsxSetViewportClip(context, i, W, H);
-	rsxSetZMinMaxControl(context, GCM_FALSE, GCM_TRUE, GCM_FALSE);
-	rsxSetShadeModel(context, GCM_SHADE_MODEL_SMOOTH);
-	rsxSetFrontFace(context, GCM_FRONTFACE_CCW);
-	rsxSetCullFaceEnable(context, GCM_FALSE);
-	rsxSetUserClipPlaneControl(context, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE,
-	                           GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE);
-}
 static void blend_premul(bool on)
 {
 	rsxSetBlendEnable(context, on ? GCM_TRUE : GCM_FALSE);
@@ -294,17 +296,16 @@ static void draw_sprites(const Sprite *s, int ns)
 void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots, int ndots, const Sprite *s, int ns)
 {
 	sframe ^= 1; scursor = 0; cur_prog = 0;
-	set_env();
-	rsxSetClearColor(context, 0x03060D);
 	rsxSetClearDepthStencil(context, 0xffff);
-	rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_Z);
+	rsxClearSurface(context, GCM_CLEAR_Z);
 	rsxSetDepthTestEnable(context, GCM_FALSE);
 	rsxSetDepthWriteEnable(context, GCM_FALSE);
-	blend_premul(true);
 	rsxInvalidateVertexCache(context);
 
-	/* 1. background: stars + atmosphere glow */
-	draw_sprites(bg, nbg);
+	/* 1. background: stars (opaque, no blend) + atmosphere glow (blended) */
+	if (nbg > 0) { blend_premul(false); draw_sprites(bg, 1); }
+	blend_premul(true);
+	if (nbg > 1) draw_sprites(bg + 1, nbg - 1);
 
 	RG_STAGE(20);
 	/* 2. globe */

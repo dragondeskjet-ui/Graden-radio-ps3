@@ -13,8 +13,8 @@
 static int W, H, U;
 static int PX, PY, PW, PH, CY, CH;    /* left panel and player card */
 static float VCX, VCY;                /* globe centre */
-static u32 *layer, *hudbuf, *toastbuf, *atlas, *stars;
-static int HUD_W, HUD_H, TOAST_W, TOAST_H;
+static u32 *layer, *panel_bg, *hudbuf, *toastbuf, *hintbuf, *atlas, *stars;
+static int UI_W, HUD_W, HUD_H, TOAST_W, TOAST_H, HINT_W, HINT_H;
 
 /* ---------------- themes ---------------- */
 struct Theme { const char *name; u32 top; int top_a; u32 bot; int bot_a; int gloss_a; int border_a; u32 text, dim, line; int line_a; u32 btn_bg, btn_fg; bool light; };
@@ -391,7 +391,6 @@ static void nearby(const UiModel *m, int y, int bottom)
 
 static void panel(const UiModel *m)
 {
-	glass(PX, PY, PW, PH, 2 * U + U / 2);
 	gfx_clip(PX, PY, PW, PH);
 	int x = PX + 3 * U, w = PW - 6 * U;
 	switch (m->view) {
@@ -453,7 +452,6 @@ static void panel(const UiModel *m)
 
 static void player_card(const UiModel *m)
 {
-	glass(PX, CY, PW, CH, 2 * U + U / 2);
 	gfx_clip(PX, CY, PW, CH);
 	int x = PX + 3 * U, w = PW - 6 * U, y = CY + 2 * U, st = m->pstate, ic = 5 * U;
 	if (st == P_PLAYING) eq(x + w - ic, y + U / 2, ic - U, true);
@@ -485,8 +483,11 @@ static void player_card(const UiModel *m)
 	gfx_noclip();
 }
 
-static void hint_bar(const UiModel *m)
+static int hint_last_view = -1, hint_last_kb = -1, hint_last_th = -1, hint_last_r = -1, hint_last_g = -1, hint_last_b = -1;
+static void build_hint(const UiModel *m)
 {
+	if (m->view == hint_last_view && (int)m->kb_open == hint_last_kb && m->theme == hint_last_th && m->ar == hint_last_r && m->ag == hint_last_g && m->ab == hint_last_b) return;
+	hint_last_view = m->view; hint_last_kb = m->kb_open; hint_last_th = m->theme; hint_last_r = m->ar; hint_last_g = m->ag; hint_last_b = m->ab;
 	struct HintItem { const char *a, *b, *l; };
 	HintItem hs[6]; int n = 0;
 	switch (m->view) {
@@ -501,22 +502,42 @@ static void hint_bar(const UiModel *m)
 	int avail = W - (PX + PW + 4 * U) - 3 * U - 4 * U;
 	/* drop trailing hints that do not fit */
 	while (n > 0) { int ww = 0; for (int i = 0; i < n; i++) ww = hint(ww, 0, hs[i].a, hs[i].b, hs[i].l, true); if (ww <= avail) break; n--; }
-	if (!n) return;
-	int ww = 0; for (int i = 0; i < n; i++) ww = hint(ww, 0, hs[i].a, hs[i].b, hs[i].l, true);
-	int bh = 5 * U, cx = (int)VCX, x = cx - ww / 2, y = H - 3 * U - bh;
-	glass(x - 2 * U, y, ww + U, bh, bh / 2);
-	for (int i = 0; i < n; i++) x = hint(x, y + bh / 2, hs[i].a, hs[i].b, hs[i].l);
+	memset(hintbuf, 0, (size_t)HINT_W * HINT_H * 4);
+	if (n) {
+		int ww = 0; for (int i = 0; i < n; i++) ww = hint(ww, 0, hs[i].a, hs[i].b, hs[i].l, true);
+		int bh = 5 * U, x = (HINT_W - ww) / 2, y = 8;
+		gfx_set_target(hintbuf); gfx_target_size(HINT_W, HINT_H);
+		glass(x - 2 * U, y, ww + U, bh, bh / 2);
+		for (int i = 0; i < n; i++) x = hint(x, y + bh / 2, hs[i].a, hs[i].b, hs[i].l);
+		gfx_target_size(W, H); gfx_set_target(NULL);
+	}
+	gpu_upload(TEX_HINT, hintbuf, HINT_W, HINT_H);
 }
 
+static int pbg_th = -1, pbg_r = -1, pbg_g = -1, pbg_b = -1;
 static void build_layer(const UiModel *m)
 {
 	apply_theme(m);
-	memset(layer, 0, (size_t)W * H * 4);
-	gfx_set_target(layer);
+	if (panel_bg && (m->theme != pbg_th || m->ar != pbg_r || m->ag != pbg_g || m->ab != pbg_b)) {
+		pbg_th = m->theme; pbg_r = m->ar; pbg_g = m->ag; pbg_b = m->ab;
+		memset(panel_bg, 0, (size_t)UI_W * H * 4);
+		gfx_set_target(panel_bg); gfx_target_size(UI_W, H);
+		glass(PX, PY, PW, PH, 2 * U + U / 2);
+		glass(PX, CY, PW, CH, 2 * U + U / 2);
+		gfx_target_size(W, H); gfx_set_target(NULL);
+	}
+	if (panel_bg) memcpy(layer, panel_bg, (size_t)UI_W * H * 4);
+	else {
+		memset(layer, 0, (size_t)UI_W * H * 4);
+		gfx_set_target(layer); gfx_target_size(UI_W, H);
+		glass(PX, PY, PW, PH, 2 * U + U / 2);
+		glass(PX, CY, PW, CH, 2 * U + U / 2);
+	}
+	gfx_set_target(layer); gfx_target_size(UI_W, H);
 	ndyn = 0;
-	panel(m); player_card(m); hint_bar(m);
-	gfx_set_target(NULL);
-	gpu_upload(TEX_UI, layer, W, H);
+	panel(m); player_card(m);
+	gfx_target_size(W, H); gfx_set_target(NULL);
+	gpu_upload(TEX_UI, layer, UI_W, H);
 }
 
 /* HUD chip (coordinates, zoom, fps, TLS) -> small texture, re-rendered only when the text changes */
@@ -568,11 +589,15 @@ void ui_init(unsigned w, unsigned h)
 {
 	W = w; H = h; U = h >= 900 ? 12 : 8;
 	gfx_init(w, h);
-	layer = (u32 *)malloc((size_t)w * h * 4);
 	PX = 3 * U; PY = 3 * U; PW = W * 30 / 100; if (PW < 54 * U) PW = 54 * U;
 	CH = 17 * U; CY = H - CH - 3 * U; PH = CY - 2 * U - PY;
 	HDR_H = 14 * U;
 	VCX = PX + PW + (W - PX - PW) / 2.f; VCY = H / 2.f;
+	UI_W = ((PX + PW + 16) + 15) & ~15;
+	layer = (u32 *)malloc((size_t)UI_W * h * 4);
+	panel_bg = (u32 *)malloc((size_t)UI_W * h * 4);
+	HINT_W = ((W - PX - PW) + 15) & ~15; HINT_H = 6 * U + 16;
+	hintbuf = (u32 *)malloc((size_t)HINT_W * HINT_H * 4);
 	HUD_W = ((W / 2) + 15) & ~15; HUD_H = gfx_line_h(F_SMALL) + 2 * U + 8; hudbuf = (u32 *)malloc((size_t)HUD_W * HUD_H * 4);
 	TOAST_W = ((W / 2) + 15) & ~15; TOAST_H = gfx_line_h(F_BODY) + 2 * U + 10; toastbuf = (u32 *)malloc((size_t)TOAST_W * TOAST_H * 4);
 	make_atlas(); make_stars();
@@ -582,6 +607,7 @@ void ui_frame(UiModel *m)
 {
 	RG_STAGE(10); if (m->ui_dirty) build_layer(m);
 	RG_STAGE(11); build_hud(m);
+	build_hint(m);
 	RG_STAGE(12); build_toast(m);
 	m->ui_dirty = false;
 
@@ -605,7 +631,8 @@ void ui_frame(UiModel *m)
 			float rr = U * 1.6f; spr(x - rr * 32 / 28.f, y - rr * 32 / 28.f, rr * 64 / 28.f, rr * 64 / 28.f, UVRING, ACC, 0.8f);
 		}
 	}
-	spr(0, 0, W, H, NULL, 0xFFFFFF, 1.f, 0, TEX_UI);
+	spr(0, 0, UI_W, H, NULL, 0xFFFFFF, 1.f, 0, TEX_UI);
+	spr(VCX - HINT_W / 2.f, H - 3 * U - 5 * U - 8, HINT_W, HINT_H, NULL, 0xFFFFFF, 1.f, 0, TEX_HINT);
 	/* animated widgets from the last layer build */
 	for (int i = 0; i < ndyn; i++) {
 		const Dyn &d = dyn[i];
