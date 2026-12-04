@@ -50,7 +50,7 @@ static void quad(int tex, float x, float y, float w, float h, float u0, float v0
 	float cx = x + w / 2, cy = y + h / 2, cs = cosf(-rot), sn = sinf(-rot), ext = (fabsf(rot) > 0 ? 0.7072f * (w + h) : 0.5f * fmaxf(w, h)) + 1;
 	int X0 = (int)(cx - ext), X1 = (int)(cx + ext), Y0 = (int)(cy - ext), Y1 = (int)(cy + ext);
 	if (!rot) { X0 = (int)floorf(x); X1 = (int)ceilf(x + w); Y0 = (int)floorf(y); Y1 = (int)ceilf(y + h); }
-	bool lin = tex == TEX_ATLAS;
+	bool lin = tex == TEX_ATLAS || tex == TEX_STARS;
 	for (int py = Y0; py < Y1; py++) { if (py < 0 || py >= H) continue;
 		for (int px = X0; px < X1; px++) { if (px < 0 || px >= W) continue;
 			float dx = px + 0.5f - cx, dy = py + 0.5f - cy, lx = dx * cs - dy * sn, ly = dx * sn + dy * cs;

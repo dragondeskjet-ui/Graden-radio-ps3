@@ -31,7 +31,7 @@ struct GV { float x, y, z, u, v; };
 static GV *gverts; static u16 *gidx; static u32 gverts_off, gidx_off; static int gnidx;
 /* sprites (double buffered, drawn with indexed triangles) */
 struct SV { float x, y, u, v, r, g, b, a; };
-#define MAX_SPRITES 24576
+#define MAX_SPRITES 8192
 #define MAX_QUAD_BATCH 1024
 static SV *sverts[2]; static u32 sverts_off[2]; static int sframe = 0, scursor = 0;
 static u16 *qidx; static u32 qidx_off;
@@ -274,11 +274,10 @@ static void draw_sprites(const Sprite *s, int ns)
 	while (start < ns) {
 		int tex = s[start].tex, end = start + 1;
 		while (end < ns && s[end].tex == tex) end++;
-		if (tex >= 0 && tex < TEX_COUNT) {
+	if (tex >= 0 && tex < TEX_COUNT) {
 			Tex &t = T[tex];
 			if (t.mem[0]) {
-				rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
-				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS, false);
+				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS || tex == TEX_STARS, false);
 				for (int f = start; f < end; f += MAX_QUAD_BATCH) {
 					int cnt = end - f < MAX_QUAD_BATCH ? end - f : MAX_QUAD_BATCH;
 					u32 boff = voff + (u32)f * 4 * sizeof(SV);
@@ -296,10 +295,12 @@ static void draw_sprites(const Sprite *s, int ns)
 void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots, int ndots, const Sprite *s, int ns)
 {
 	sframe ^= 1; scursor = 0; cur_prog = 0;
+	set_env();
 	rsxSetClearDepthStencil(context, 0xffff);
 	rsxClearSurface(context, GCM_CLEAR_Z);
 	rsxSetDepthTestEnable(context, GCM_FALSE);
 	rsxSetDepthWriteEnable(context, GCM_FALSE);
+	rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
 	rsxInvalidateVertexCache(context);
 
 	/* 1. background: stars (opaque, no blend) + atmosphere glow (blended) */
@@ -324,7 +325,7 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 		rsxLoadFragmentProgramLocation(context, PGLOBE.fp, PGLOBE.foff, GCM_LOCATION_RSX);
 		cur_prog = 2;
 		rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
-		bool hi = (g.R * 2.f > 900.f || !earth_lo);
+		bool hi = (g.R * 2.f > 1100.f || !earth_lo);
 		if (earth_hi) bind_tex(ug_tex, hi ? earth_hi_off : earth_lo_off, hi ? 4096 : 1024, hi ? 2048 : 512, true, true, true);
 		else if (earth_lo) bind_tex(ug_tex, earth_lo_off, 64, 64, true, true, true);    /* plain ocean fallback */
 		attr_off(GCM_VERTEX_ATTRIB_COLOR0);

@@ -75,7 +75,7 @@ static int *ord = NULL;                                   /* place indices, bigg
 static const Place *sort_src = NULL;
 static int cmp_ord(const void *a, const void *b) { return (int)sort_src[*(const int *)b].size - (int)sort_src[*(const int *)a].size; }
 static int lod_min(float zoom) { return zoom < 1.5f ? 40 : zoom < 2.5f ? 25 : zoom < 4.f ? 12 : zoom < 7.f ? 6 : zoom < 12.f ? 3 : 1; }
-#define MAX_DOTS 3000
+#define MAX_DOTS 1800
 
 int ui_pick(const UiModel *m)
 {
@@ -130,15 +130,16 @@ static void make_atlas()
 static unsigned hsh(unsigned x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 static void make_stars()
 {
-	stars = (u32 *)malloc((size_t)W * H * 4);
-	for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+	int sw = W / 2 > 1 ? W / 2 : W, sh = H / 2 > 1 ? H / 2 : H;
+	stars = (u32 *)malloc((size_t)sw * sh * 4);
+	for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++) {
 		/* faint vertical gradient + sparse stars */
-		u32 c = mixc(0x02040A, 0x060D1C, (float)y / H);
+		u32 c = mixc(0x02040A, 0x060D1C, (float)y / sh);
 		unsigned h = hsh(x * 7919u + y * 104729u);
-		if ((h & 2047) < 3) c = mixc(c, 0xDDE6FF, ((h >> 11) & 255) / 255.f);
-		stars[y * W + x] = 0xFF000000u | c;
+		if ((h & 2047) < 4) c = mixc(c, 0xDDE6FF, ((h >> 11) & 255) / 255.f);
+		stars[y * sw + x] = 0xFF000000u | c;
 	}
-	gpu_upload(TEX_STARS, stars, W, H);
+	gpu_upload(TEX_STARS, stars, sw, sh);
 #ifndef HOST_BUILD
 	free(stars); stars = NULL;
 #endif

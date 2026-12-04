@@ -135,9 +135,19 @@ void waitflip()
 	int spins = 0;
 	while(gcmGetFlipStatus()!=0) {
 		usleep(200);
-		if (++spins == 5000) {
+		++spins;
+		if (spins == 5000) {
 			u32 used = context ? (u32)((char *)context->current - (char *)context->begin) : 0;
-			rg_log("waitflip >1s: status=%d curr_fb=%u fifo=%u", gcmGetFlipStatus(), curr_fb, used);
+			gcmControlRegister volatile *ctrl = context ? gcmGetControlRegister(context) : NULL;
+			rg_log("waitflip >1s: status=%u curr_fb=%u get=%08x put=%08x ref=%08x fifo=%u",
+			       gcmGetFlipStatus(), curr_fb, ctrl ? ctrl->get : 0, ctrl ? ctrl->put : 0, ctrl ? ctrl->ref : 0, used);
+		} else if (spins >= 10000) {
+			gcmControlRegister volatile *ctrl = context ? gcmGetControlRegister(context) : NULL;
+			if (ctrl && ctrl->get == ctrl->put) {
+				rg_log("waitflip recover: RSX idle (get==put=%08x), resetting flip", ctrl->get);
+				break;
+			}
+			spins = 5001; /* keep waiting if RSX actually stalled in FIFO */
 		}
 	}
 	gcmResetFlipStatus();
@@ -151,22 +161,6 @@ void flip()
 	s32 rc = gcmSetFlip(context,curr_fb);
 	if (rc != 0) rg_log("gcmSetFlip err=%d fb=%u", rc, curr_fb);
 	rsxFlushBuffer(context);
-
-	u32 used = (u32)((char *)context->current - (char *)context->begin);
-	u32 cap  = (u32)((char *)context->end - (char *)context->begin);
-	if (cap > 4096 && used > cap / 2) {
-		waitRSXIdle();
-		u32 boff = 0;
-		if (rsxAddressToOffset(context->begin, &boff) == 0) {
-			*(vu32 *)context->current = (boff & 0x1FFFFFFCu) | 0x20000000u;
-			__sync_synchronize();
-			context->current = context->begin;
-			rsxFlushBuffer(context);
-			waitRSXIdle();
-			static int wlogs = 0;
-			if (wlogs < 4) { wlogs++; rg_log("fifo wrap ok: was %u/%u", used, cap); }
-		}
-	}
 
 	gcmSetWaitFlip(context);
 

@@ -267,6 +267,7 @@ int main(int, const char **)
 	rg_log("start %ux%u", display_width, display_height);
 	gpu_init(display_width, display_height);
 	ui_init(display_width, display_height);
+	rg_log("ui_init ok");
 
 	memset(&M, 0, sizeof M);
 	M.view = UV_MAP; M.lon = -30; M.lat = 15; M.zoom = 1.f; M.hover = -1;
