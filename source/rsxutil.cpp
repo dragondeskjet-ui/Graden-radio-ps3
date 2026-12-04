@@ -138,11 +138,11 @@ void waitflip()
 		++spins;
 		if (spins == 5000) {
 			u32 used = context ? (u32)((char *)context->current - (char *)context->begin) : 0;
-			gcmControlRegister volatile *ctrl = context ? gcmGetControlRegister(context) : NULL;
+			gcmControlRegister volatile *ctrl = gcmGetControlRegister();
 			rg_log("waitflip >1s: status=%u curr_fb=%u get=%08x put=%08x ref=%08x fifo=%u",
 			       gcmGetFlipStatus(), curr_fb, ctrl ? ctrl->get : 0, ctrl ? ctrl->put : 0, ctrl ? ctrl->ref : 0, used);
 		} else if (spins >= 10000) {
-			gcmControlRegister volatile *ctrl = context ? gcmGetControlRegister(context) : NULL;
+			gcmControlRegister volatile *ctrl = gcmGetControlRegister();
 			if (ctrl && ctrl->get == ctrl->put) {
 				rg_log("waitflip recover: RSX idle (get==put=%08x), resetting flip", ctrl->get);
 				break;
