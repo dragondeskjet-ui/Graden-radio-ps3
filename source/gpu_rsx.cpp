@@ -152,7 +152,9 @@ bool gpu_init(int w, int h)
 	cg_east = rsxVertexProgramGetConst(PGLOBE.vp, "east"); cg_north = rsxVertexProgramGetConst(PGLOBE.vp, "north");
 	cg_view = rsxVertexProgramGetConst(PGLOBE.vp, "view"); cg_scr = rsxVertexProgramGetConst(PGLOBE.vp, "scr");
 	ug_tex = tex_index(PGLOBE.fp, "tex");
-	rg_log("gpu_init: 2d scr=%p | globe e=%p n=%p v=%p s=%p | tex2d=%d texg=%d", c2d_scr, cg_east, cg_north, cg_view, cg_scr, u2d_tex, ug_tex);
+	rg_log("gpu_init: 2d scr=%p | globe e=%p n=%p v=%p s=%p | tex2d=%d texg=%d | cb=%u",
+	       c2d_scr, cg_east, cg_north, cg_view, cg_scr, u2d_tex, ug_tex,
+	       context ? (u32)((char *)context->end - (char *)context->begin) : 0);
 	for (int i = 0; i < 2; i++) {
 		sverts[i] = (SV *)rsxMemalign(128, MAX_SPRITES * 4 * sizeof(SV));
 		if (sverts[i]) rsxAddressToOffset(sverts[i], &sverts_off[i]);

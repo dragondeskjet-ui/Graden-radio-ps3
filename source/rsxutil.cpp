@@ -154,6 +154,21 @@ void flip()
 
 	gcmSetWaitFlip(context);
 
+	u32 used = (u32)((char *)context->current - (char *)context->begin);
+	u32 cap  = (u32)((char *)context->end - (char *)context->begin);
+	if (cap > 65536 && used > cap / 2) {
+		waitRSXIdle();
+		u32 boff = 0;
+		if (rsxAddressToOffset(context->begin, &boff) == 0) {
+			*(vu32 *)context->current = (boff & 0x1FFFFFFCu) | 0x20000000u;
+			__sync_synchronize();
+			context->current = context->begin;
+			rsxFlushBuffer(context);
+			waitRSXIdle();
+			rg_log("fifo wrap ok: was %u/%u", used, cap);
+		}
+	}
+
 	curr_fb ^= 1;
 	setRenderTarget(curr_fb);
 
