@@ -32,38 +32,41 @@ static inline u32 blend(u32 d, u32 s, int a)
 }
 static inline void px(int x, int y, u32 c, int a)
 {
-	if (x < CX0 || y < CY0 || x >= CX1 || y >= CY1) return;
+	if (!fb || x < CX0 || y < CY0 || x >= CX1 || y >= CY1) return;
 	if ((unsigned)x < (unsigned)W && (unsigned)y < (unsigned)H) { u32 *p = fb + y * W + x; *p = blend(*p, c, a); }
 }
 void gfx_clip(int x, int y, int w, int h) { CX0 = x; CY0 = y; CX1 = x + w; CY1 = y + h; }
 void gfx_noclip() { CX0 = 0; CY0 = 0; CX1 = 1 << 30; CY1 = 1 << 30; }
 
-void gfx_clear(u32 argb) { for (int i = 0; i < W * H; i++) fb[i] = argb; }
+void gfx_clear(u32 argb) { if (!fb) return; for (int i = 0; i < W * H; i++) fb[i] = argb; }
 
 static bool clip(int &x, int &y, int &w, int &h)
 {
 	int x0 = CX0 > 0 ? CX0 : 0, y0 = CY0 > 0 ? CY0 : 0, x1 = CX1 < W ? CX1 : W, y1 = CY1 < H ? CY1 : H;
-	if (x < x0) { w -= x0 - x; x = x0; } if (y < y0) { h -= y0 - y; y = y0; }
-	if (x + w > x1) w = x1 - x; if (y + h > y1) h = y1 - y;
+	if (x < x0) { w -= x0 - x; x = x0; }
+	if (y < y0) { h -= y0 - y; y = y0; }
+	if (x + w > x1) w = x1 - x;
+	if (y + h > y1) h = y1 - y;
 	return w > 0 && h > 0;
 }
 void gfx_rect(int x, int y, int w, int h, u32 rgb)
 {
-	if (!clip(x, y, w, h)) return;
+	if (!fb || !clip(x, y, w, h)) return;
 	u32 c = 0xFF000000u | rgb;
 	for (int j = 0; j < h; j++) { u32 *p = fb + (y + j) * W + x; for (int i = 0; i < w; i++) p[i] = c; }
 }
 void gfx_rect_a(int x, int y, int w, int h, u32 rgb, int a)
 {
 	if (a >= 255) { gfx_rect(x, y, w, h, rgb); return; }
-	if (!clip(x, y, w, h)) return;
+	if (!fb || !clip(x, y, w, h)) return;
 	for (int j = 0; j < h; j++) { u32 *p = fb + (y + j) * W + x; for (int i = 0; i < w; i++) p[i] = blend(p[i], rgb, a); }
 }
 static inline int cov(float d) { float c = 0.5f - d; return c <= 0 ? 0 : (c >= 1 ? 255 : (int)(c * 255)); }
 
 void gfx_rrect(int x, int y, int w, int h, int r, u32 rgb, int a)
 {
-	if (r * 2 > h) r = h / 2; if (r * 2 > w) r = w / 2;
+	if (r * 2 > h) r = h / 2;
+	if (r * 2 > w) r = w / 2;
 	if (r <= 0) { gfx_rect_a(x, y, w, h, rgb, a); return; }
 	gfx_rect_a(x, y + r, w, h - 2 * r, rgb, a);
 	for (int j = 0; j < r; j++) {
@@ -79,7 +82,8 @@ void gfx_rrect(int x, int y, int w, int h, int r, u32 rgb, int a)
 /* rounded rect with vertical gradient (colour and alpha) */
 void gfx_rrect_v(int x, int y, int w, int h, int r, u32 c0, int a0, u32 c1, int a1)
 {
-	if (r * 2 > h) r = h / 2; if (r * 2 > w) r = w / 2;
+	if (r * 2 > h) r = h / 2;
+	if (r * 2 > w) r = w / 2;
 	for (int j = 0; j < h; j++) {
 		float t = h > 1 ? (float)j / (h - 1) : 0.f;
 		int ar = ((c0 >> 16) & 255) + (int)((((int)(c1 >> 16) & 255) - (int)((c0 >> 16) & 255)) * t);
@@ -101,7 +105,8 @@ void gfx_rrect_v(int x, int y, int w, int h, int r, u32 c0, int a0, u32 c1, int 
 /* rounded rect outline */
 void gfx_rrect_stroke(int x, int y, int w, int h, int r, float th, u32 c, int a)
 {
-	if (r * 2 > h) r = h / 2; if (r * 2 > w) r = w / 2;
+	if (r * 2 > h) r = h / 2;
+	if (r * 2 > w) r = w / 2;
 	for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
 		float dx = i < r ? r - i - 0.5f : (i >= w - r ? i - (w - r) + 0.5f : 0.f);
 		float dy = j < r ? r - j - 0.5f : (j >= h - r ? j - (h - r) + 0.5f : 0.f);
@@ -191,18 +196,21 @@ static int glyph(const FontDef *f, int x, int base, int c, u32 rgb, int a)
 }
 int gfx_text(const FontDef *f, int x, int y, const char *utf8, u32 rgb, int a)
 {
+	if (!utf8) return 0;
 	const unsigned char *s = (const unsigned char *)utf8; int x0 = x, base = y + f->ascent, c;
 	while (*s) { s += next_char(s, &c); x += glyph(f, x, base, c, rgb, a); }
 	return x - x0;
 }
 int gfx_text_w(const FontDef *f, const char *utf8)
 {
+	if (!utf8) return 0;
 	const unsigned char *s = (const unsigned char *)utf8; int w = 0, c;
 	while (*s) { s += next_char(s, &c); if (c < 32 || c > 255) c = '?'; w += f->g[c - 32].adv; }
 	return w;
 }
 int gfx_text_fit(const FontDef *f, int x, int y, const char *utf8, int maxw, u32 rgb, int a)
 {
+	if (!utf8) return 0;
 	if (gfx_text_w(f, utf8) <= maxw) return gfx_text(f, x, y, utf8, rgb, a);
 	int ell = gfx_text_w(f, "..."), w = 0, base = y + f->ascent, c;
 	const unsigned char *s = (const unsigned char *)utf8;

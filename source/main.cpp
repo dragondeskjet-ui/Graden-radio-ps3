@@ -46,14 +46,20 @@ static sys_ppu_thread_t job_th; static int job_started = 0;
 static void job_entry(void *)
 {
 	bool ok = job_kind == J_PLACES ? api_load_places(job_err, sizeof job_err) : api_load_stations(job_arg, job_err, sizeof job_err);
+	__sync_synchronize();
 	job_state = ok ? 2 : 3;
 	sysThreadExit(0);
 }
+static void job_join()
+{
+	if (job_started) { u64 r = 0; sysThreadJoin(job_th, &r); job_started = 0; }
+}
 static void job_start(int kind, const char *arg)
 {
-	if (job_started) { u64 r; sysThreadJoin(job_th, &r); job_started = 0; }
+	job_join();
 	job_kind = kind; job_state = 1; job_err[0] = 0;
 	snprintf(job_arg, sizeof job_arg, "%s", arg ? arg : "");
+	__sync_synchronize();
 	if (sysThreadCreate(&job_th, job_entry, NULL, 2500, 0x80000, THREAD_JOINABLE, (char *)"rg_job") == 0) job_started = 1;
 	else { job_state = 3; snprintf(job_err, sizeof job_err, "No se pudo crear el hilo"); }
 }
@@ -73,7 +79,8 @@ static void favs_load()
 	char line[256];
 	while (nfav < MAX_FAVS && fgets(line, sizeof line, f)) {
 		line[strcspn(line, "\r\n")] = 0;
-		char *a = strtok(line, "\t"), *b = strtok(NULL, "\t"), *c = strtok(NULL, "\t");
+		char *sp = NULL;
+		char *a = strtok_r(line, "\t", &sp), *b = strtok_r(NULL, "\t", &sp), *c = strtok_r(NULL, "\t", &sp);
 		if (!a || !b) continue;
 		Fav &v = favs[nfav++];
 		snprintf(v.id, sizeof v.id, "%s", a); snprintf(v.name, sizeof v.name, "%s", b); snprintf(v.place, sizeof v.place, "%s", c ? c : "");
@@ -101,31 +108,52 @@ static int cmp_place_size(const void *a, const void *b) { return (int)sort_base[
 
 static void build_countries()
 {
-	free(countries); free(country_places); free(cfilter);
-	countries = (Country *)calloc(g_nplaces + 1, sizeof(Country)); ncountries = 0;
-	int *cidx = (int *)malloc(sizeof(int) * (g_nplaces + 1));
+	free(countries); countries = NULL; ncountries = 0;
+	free(country_places); country_places = NULL;
+	free(cfilter); cfilter = NULL; ncfilter = 0;
+	if (g_nplaces <= 0 || !g_places) return;
+	int ccap = 256;
+	countries = (Country *)calloc(ccap, sizeof(Country));
+	int *cidx = (int *)malloc(sizeof(int) * (size_t)g_nplaces);
+	if (!countries || !cidx) { free(countries); countries = NULL; free(cidx); return; }
 	for (int i = 0; i < g_nplaces; i++) {
+		const char *cname = g_places[i].country[0] ? g_places[i].country : "?";
 		int c = -1;
-		for (int k = ncountries - 1; k >= 0; k--) if (!strcmp(countries[k].name, g_places[i].country)) { c = k; break; }
-		if (c < 0) { c = ncountries++; snprintf(countries[c].name, sizeof countries[c].name, "%s", g_places[i].country[0] ? g_places[i].country : "?"); }
+		for (int k = ncountries - 1; k >= 0; k--) if (!strcmp(countries[k].name, cname)) { c = k; break; }
+		if (c < 0) {
+			if (ncountries >= ccap) {
+				ccap *= 2;
+				Country *nc = (Country *)realloc(countries, sizeof(Country) * (size_t)ccap);
+				if (!nc) { free(countries); countries = NULL; ncountries = 0; free(cidx); return; }
+				countries = nc;
+			}
+			c = ncountries++;
+			memset(&countries[c], 0, sizeof(Country));
+			snprintf(countries[c].name, sizeof countries[c].name, "%s", cname);
+		}
 		countries[c].nplaces++; countries[c].nstations += g_places[i].size; cidx[i] = c;
 	}
-	/* stable sort by name, remembering mapping */
-	int *order = (int *)malloc(sizeof(int) * (ncountries + 1));
-	for (int k = 0; k < ncountries; k++) order[k] = k;
-	Country *sorted = (Country *)malloc(sizeof(Country) * (ncountries + 1));
-	memcpy(sorted, countries, sizeof(Country) * ncountries);
+	Country *sorted = (Country *)malloc(sizeof(Country) * (size_t)(ncountries + 1));
+	int *remap = (int *)malloc(sizeof(int) * (size_t)(ncountries + 1));
+	country_places = (int *)malloc(sizeof(int) * (size_t)g_nplaces);
+	cfilter = (const Country **)malloc(sizeof(Country *) * (size_t)(ncountries + 1));
+	if (!sorted || !remap || !country_places || !cfilter) {
+		free(sorted); free(remap); free(country_places); country_places = NULL;
+		free(cfilter); cfilter = NULL; free(countries); countries = NULL; ncountries = 0; free(cidx); return;
+	}
+	memcpy(sorted, countries, sizeof(Country) * (size_t)ncountries);
 	qsort(sorted, ncountries, sizeof(Country), cmp_country);
-	int *remap = (int *)malloc(sizeof(int) * (ncountries + 1));
-	for (int k = 0; k < ncountries; k++) for (int j = 0; j < ncountries; j++) if (!strcmp(sorted[j].name, countries[k].name)) { remap[k] = j; break; }
+	for (int k = 0; k < ncountries; k++) {
+		remap[k] = 0;
+		for (int j = 0; j < ncountries; j++) if (!strcmp(sorted[j].name, countries[k].name)) { remap[k] = j; break; }
+	}
 	free(countries); countries = sorted;
-	int off = 0; for (int k = 0; k < ncountries; k++) { countries[k].first = off; off += countries[k].nplaces; countries[k].nplaces = 0; }
-	country_places = (int *)malloc(sizeof(int) * (g_nplaces + 1));
+	int off = 0;
+	for (int k = 0; k < ncountries; k++) { countries[k].first = off; off += countries[k].nplaces; countries[k].nplaces = 0; }
 	for (int i = 0; i < g_nplaces; i++) { Country &c = countries[remap[cidx[i]]]; country_places[c.first + c.nplaces++] = i; }
 	sort_base = g_places;
 	for (int k = 0; k < ncountries; k++) qsort(country_places + countries[k].first, countries[k].nplaces, sizeof(int), cmp_place_size);
-	free(order); free(remap); free(cidx);
-	cfilter = (const Country **)malloc(sizeof(Country *) * (ncountries + 1));
+	free(remap); free(cidx);
 }
 
 /* lower-case ASCII with common Latin-1 accents folded, for matching */
@@ -136,8 +164,8 @@ static void fold(const char *s, char *o, size_t n)
 		int c = *p;
 		if (c == 0xC3 && p[1]) {
 			int d = p[1] | 0x20; p++;
-			c = (d >= 0xE0 && d <= 0xE5) ? 'a' : (d == 0xE7) ? 'c' : (d >= 0xE8 && d <= 0xEB) ? 'e' : (d >= 0xEC && d <= 0xEF) ? 'i' :
-			    (d == 0xF1) ? 'n' : (d >= 0xF2 && d <= 0xF6) ? 'o' : (d >= 0xF9 && d <= 0xFC) ? 'u' : '?';
+			c = (d >= 0xA0 && d <= 0xA5) ? 'a' : (d == 0xA7) ? 'c' : (d >= 0xA8 && d <= 0xAB) ? 'e' : (d >= 0xAC && d <= 0xAF) ? 'i' :
+			    (d == 0xB1) ? 'n' : (d >= 0xB2 && d <= 0xB6) ? 'o' : (d >= 0xB9 && d <= 0xBC) ? 'u' : '?';
 		}
 		o[k++] = (char)tolower(c);
 	}
@@ -145,8 +173,9 @@ static void fold(const char *s, char *o, size_t n)
 }
 static void apply_filter()
 {
-	char q[40]; fold(query, q, sizeof q);
 	ncfilter = 0;
+	if (!cfilter || !countries || ncountries <= 0) return;
+	char q[40]; fold(query, q, sizeof q);
 	for (int k = 0; k < ncountries; k++) {
 		char nm[64]; fold(countries[k].name, nm, sizeof nm);
 		if (!q[0] || strstr(nm, q)) cfilter[ncfilter++] = &countries[k];
@@ -168,7 +197,8 @@ static void conf_load(UiModel &m)
 	int lo, la, z, v, t, th, r, g, b;   /* integers only: no float scanf/printf (not thread-safe in newlib) */
 	if (fscanf(f, "v2 %d %d %d %d %d %d %d %d %d", &lo, &la, &z, &v, &t, &th, &r, &g, &b) == 9) {
 		m.lon = lo / 1000.f; m.lat = la / 1000.f; m.zoom = z < 1000 ? 1.f : (z > 40000 ? 40.f : z / 1000.f);
-		if (m.lat > 85) m.lat = 85; if (m.lat < -85) m.lat = -85;
+		if (m.lat > 85) m.lat = 85;
+		if (m.lat < -85) m.lat = -85;
 		player_set_volume(v / 1000.f); g_tls_verify = t;
 		m.theme = ((th % UI_NTHEMES) + UI_NTHEMES) % UI_NTHEMES; m.ar = r & 255; m.ag = g & 255; m.ab = b & 255;
 	}
@@ -196,6 +226,7 @@ static void fly_to(const Place &p, float min_zoom)
 }
 static void open_stations(int pi, UiView back)
 {
+	if (pi < 0 || pi >= g_nplaces || !g_places) return;
 	M.panel_place = &g_places[pi];
 	M.st_sel = M.st_top = 0; M.nst = 0; g_nstations = 0; M.error = NULL;
 	job_start(J_STATIONS, g_places[pi].id);
@@ -214,9 +245,12 @@ static bool list_nav(int *sel, int *top, int n, int rows, bool up, bool dn, bool
 {
 	if (n <= 0) return false;
 	int p = *sel;
-	if (up) (*sel)--; if (dn) (*sel)++;
-	if (pgup) *sel -= rows; if (pgdn) *sel += rows;
-	if (*sel < 0) *sel = 0; if (*sel >= n) *sel = n - 1;
+	if (up) (*sel)--;
+	if (dn) (*sel)++;
+	if (pgup) *sel -= rows;
+	if (pgdn) *sel += rows;
+	if (*sel < 0) *sel = 0;
+	if (*sel >= n) *sel = n - 1;
 	scroll_fix(*sel, top, n, rows);
 	return p != *sel;
 }
@@ -254,25 +288,27 @@ int main(int, const char **)
 	if (!audio_ok) toast("No se pudo abrir la salida de audio");
 
 	padInfo pinfo; padData pd;
+	memset(&pinfo, 0, sizeof pinfo); memset(&pd, 0, sizeof pd);
 	u32 prev = 0; int rep = 0, save_timer = 0, still = 0, last_hover = -2, last_state = -1, last_nst = -1;
 	float last_vol = -1; int fps_frames = 0; u64 fps_t0 = now_us();
 
 	while (running) {
 		sysUtilCheckCallback();
-		ioPadGetInfo(&pinfo);
 		static int lx = 0, ly = 0, ry = 0;
 		u32 b = 0; bool padfound = false;
-		for (int i = 0; i < MAX_PADS; i++) {
-			if (!pinfo.status[i]) continue;
-			ioPadGetData(i, &pd);
-			padfound = true;
-			if (pd.len == 0) { b = prev; break; }   /* no new data this frame: keep buttons and sticks */
-			b = (pd.BTN_CROSS << 0) | (pd.BTN_CIRCLE << 1) | (pd.BTN_TRIANGLE << 2) | (pd.BTN_SQUARE << 3) |
-			    (pd.BTN_START << 4) | (pd.BTN_SELECT << 5) | (pd.BTN_L1 << 6) | (pd.BTN_R1 << 7) | (pd.BTN_L2 << 8) | (pd.BTN_R2 << 9) |
-			    (pd.BTN_UP << 10) | (pd.BTN_DOWN << 11) | (pd.BTN_LEFT << 12) | (pd.BTN_RIGHT << 13) | (pd.BTN_L3 << 14) | (pd.BTN_R3 << 15);
-			int hx = (int)pd.ANA_L_H - 128, hy = (int)pd.ANA_L_V - 128, rv = (int)pd.ANA_R_V - 128;
-			lx = abs(hx) > 28 ? hx : 0; ly = abs(hy) > 28 ? hy : 0; ry = abs(rv) > 28 ? rv : 0;
-			break;
+		if (ioPadGetInfo(&pinfo) == 0) {
+			for (int i = 0; i < MAX_PADS; i++) {
+				if (!pinfo.status[i]) continue;
+				if (ioPadGetData(i, &pd) != 0) continue;
+				padfound = true;
+				if (pd.len == 0) { b = prev; break; }   /* no new data this frame: keep buttons and sticks */
+				b = (pd.BTN_CROSS << 0) | (pd.BTN_CIRCLE << 1) | (pd.BTN_TRIANGLE << 2) | (pd.BTN_SQUARE << 3) |
+				    (pd.BTN_START << 4) | (pd.BTN_SELECT << 5) | (pd.BTN_L1 << 6) | (pd.BTN_R1 << 7) | (pd.BTN_L2 << 8) | (pd.BTN_R2 << 9) |
+				    (pd.BTN_UP << 10) | (pd.BTN_DOWN << 11) | (pd.BTN_LEFT << 12) | (pd.BTN_RIGHT << 13) | (pd.BTN_L3 << 14) | (pd.BTN_R3 << 15);
+				int hx = (int)pd.ANA_L_H - 128, hy = (int)pd.ANA_L_V - 128, rv = (int)pd.ANA_R_V - 128;
+				lx = abs(hx) > 28 ? hx : 0; ly = abs(hy) > 28 ? hy : 0; ry = abs(rv) > 28 ? rv : 0;
+				break;
+			}
 		}
 		if (!padfound) { lx = ly = ry = 0; }
 		u32 pr = b & ~prev; prev = b;
@@ -288,6 +324,8 @@ int main(int, const char **)
 		RG_STAGE(2);
 		/* background jobs */
 		if (M.loading && job_state != 1) {
+			job_join();
+			__sync_synchronize();
 			if (job_kind == J_PLACES) {
 				if (job_state == 2) {
 					rg_log("places loaded: %d", g_nplaces);
@@ -295,6 +333,7 @@ int main(int, const char **)
 					ui_set_places(g_places, g_nplaces); rg_log("ui_set_places ok");
 					build_countries(); rg_log("countries: %d", ncountries);
 					apply_filter(); rg_log("filter ok");
+					M.clist = cfilter; M.nclist = ncfilter;
 					char t[64]; snprintf(t, sizeof t, "%d ciudades con radio", g_nplaces); toast(t);
 				} else M.error = job_err;
 			} else if (job_kind == J_STATIONS) { if (job_state == 2) { M.nst = g_nstations; M.error = NULL; } else M.error = job_err; }
@@ -306,7 +345,10 @@ int main(int, const char **)
 		if (P(15)) { g_tls_verify = !g_tls_verify; toast(g_tls_verify ? "Verificación TLS activada" : "Verificación TLS desactivada"); save_timer = 60; }
 		if (D(8) || D(9)) { player_set_volume(player_get_volume() + (D(9) ? 0.01f : -0.01f)); save_timer = 120; }
 		if (P(4) && !M.kb_open) { M.view = M.view == UV_MENU ? UV_MAP : UV_MENU; }
-		if (P(5) && !M.kb_open) { if (M.view == UV_COUNTRIES || M.view == UV_CITIES) M.view = UV_MAP; else { M.view = UV_COUNTRIES; apply_filter(); M.c_sel = M.c_top = 0; } }
+		if (P(5) && !M.kb_open) {
+			if (M.view == UV_COUNTRIES || M.view == UV_CITIES) M.view = UV_MAP;
+			else { M.view = UV_COUNTRIES; apply_filter(); M.clist = cfilter; M.nclist = ncfilter; M.c_sel = M.c_top = 0; }
+		}
 
 		bool moved = false;
 		if (M.view == UV_MAP) {
@@ -316,8 +358,10 @@ int main(int, const char **)
 			float my = (D(10) ? 1.f : 0.f) - (D(11) ? 1.f : 0.f) - ly / 100.f;
 			if (mx || my) {
 				M.lon += mx * spd / fmaxf(0.25f, cosf(M.lat * 0.0174533f)); M.lat += my * spd; anim_cam = false;
-				if (M.lon > 180) M.lon -= 360; if (M.lon < -180) M.lon += 360;
-				if (M.lat > 85) M.lat = 85; if (M.lat < -85) M.lat = -85;
+				if (M.lon > 180) M.lon -= 360;
+				if (M.lon < -180) M.lon += 360;
+				if (M.lat > 85) M.lat = 85;
+				if (M.lat < -85) M.lat = -85;
 				moved = true;
 			}
 			if (P(14) && M.nplaces) { fly_to(g_places[rand() % M.nplaces], 5); toast("Viajando a un lugar al azar…"); }
@@ -326,7 +370,7 @@ int main(int, const char **)
 			if (P(1)) { M.view = back_from_stations; anim_cam = false; }
 			int rows = ui_rows(&M);
 			list_nav(&M.st_sel, &M.st_top, M.nst, rows, stepup, stepdn, P(6), P(7));
-			if (M.nst > 0 && !M.loading) {
+			if (M.nst > 0 && !M.loading && M.panel_place) {
 				const Station &s = g_stations[M.st_sel];
 				char place[96]; snprintf(place, sizeof place, "%s, %s", M.panel_place->title, M.panel_place->country);
 				if (P(0) && audio_ok) play(s.id, s.name, place);
@@ -394,7 +438,7 @@ int main(int, const char **)
 			if (P(0)) {
 				switch (M.menu_sel) {
 				case MENU_FAVS: M.view = UV_FAVS; M.fav_sel = M.fav_top = 0; break;
-				case MENU_COUNTRIES: M.view = UV_COUNTRIES; apply_filter(); M.c_sel = M.c_top = 0; break;
+				case MENU_COUNTRIES: M.view = UV_COUNTRIES; apply_filter(); M.clist = cfilter; M.nclist = ncfilter; M.c_sel = M.c_top = 0; break;
 				case MENU_THEME: M.theme = (M.theme + 1) % UI_NTHEMES; save_timer = 30; break;
 				case MENU_TLS: g_tls_verify = !g_tls_verify; save_timer = 30; break;
 				case MENU_RANDOM: if (M.nplaces) { M.view = UV_MAP; fly_to(g_places[rand() % M.nplaces], 5); } break;
@@ -415,7 +459,8 @@ int main(int, const char **)
 		if (anim_cam) {
 			float dl = tgt_lon - M.lon; if (dl > 180) dl -= 360; if (dl < -180) dl += 360;
 			M.lon += dl * 0.12f; M.lat += (tgt_lat - M.lat) * 0.12f; M.zoom *= powf(tgt_zoom / M.zoom, 0.12f);
-			if (M.lon > 180) M.lon -= 360; if (M.lon < -180) M.lon += 360;
+			if (M.lon > 180) M.lon -= 360;
+			if (M.lon < -180) M.lon += 360;
 			if (fabsf(dl) < 0.005f && fabsf(tgt_lat - M.lat) < 0.005f && fabsf(M.zoom / tgt_zoom - 1) < 0.003f) anim_cam = false;
 			moved = true;
 		}
@@ -456,6 +501,9 @@ int main(int, const char **)
 		if (t - fps_t0 >= 500000) { M.fps = fps_frames * 1e6f / (float)(t - fps_t0); fps_frames = 0; fps_t0 = t; }
 	}
 
+	g_http_abort = 1;
+	rg_watchdog_stop();
+	job_join();
 	conf_save(M);
 	player_shutdown();
 	http_shutdown();

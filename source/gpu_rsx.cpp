@@ -42,9 +42,9 @@ static void load_prog(Prog &p, const void *vpo, const void *fpo)
 	p.fp = NULL;
 	if (fpo) {
 		p.fp = (rsxFragmentProgram *)fpo;
-		void *uc; rsxFragmentProgramGetUCode(p.fp, &uc, &sz);
-		p.fucode = rsxMemalign(64, sz); memcpy(p.fucode, uc, sz);
-		rsxAddressToOffset(p.fucode, &p.foff);
+		void *uc = NULL; sz = 0; rsxFragmentProgramGetUCode(p.fp, &uc, &sz);
+		p.fucode = (uc && sz) ? rsxMemalign(64, sz) : NULL;
+		if (p.fucode) { memcpy(p.fucode, uc, sz); __sync_synchronize(); rsxAddressToOffset(p.fucode, &p.foff); }
 	}
 }
 
@@ -53,21 +53,29 @@ static void tex_alloc(int slot, int w, int h, bool dbl)
 	Tex &t = T[slot]; t.w = w; t.h = h; t.dbl = dbl; t.cur = 0;
 	for (int i = 0; i < (dbl ? 2 : 1); i++) {
 		t.mem[i] = (u32 *)rsxMemalign(128, (size_t)w * h * 4);
+		if (!t.mem[i]) {
+			if (i == 1 && t.mem[0]) { rsxFree(t.mem[0]); t.mem[0] = NULL; }
+			t.mem[1] = NULL; return;
+		}
 		memset(t.mem[i], 0, (size_t)w * h * 4);
 		rsxAddressToOffset(t.mem[i], &t.off[i]);
 	}
+	__sync_synchronize();
 	if (!dbl) { t.mem[1] = t.mem[0]; t.off[1] = t.off[0]; }
 }
 
 void gpu_upload(int slot, const u32 *argb, int w, int h)
 {
+	if (slot < 0 || slot >= TEX_COUNT || !argb || w <= 0 || h <= 0) return;
 	Tex &t = T[slot];
 	if (!t.mem[0] || w != t.w || h != t.h) {
-		if (t.mem[0]) { rsxFree(t.mem[0]); if (t.dbl) rsxFree(t.mem[1]); t.mem[0] = NULL; }
+		if (t.mem[0]) { rsxFree(t.mem[0]); if (t.dbl && t.mem[1]) rsxFree(t.mem[1]); t.mem[0] = t.mem[1] = NULL; }
 		tex_alloc(slot, w, h, slot == TEX_UI || slot == TEX_HUD || slot == TEX_TOAST);
 	}
 	int dst = t.dbl ? t.cur ^ 1 : 0;
+	if (!t.mem[dst]) return;
 	memcpy(t.mem[dst], argb, (size_t)w * h * 4);
+	__sync_synchronize();
 	t.cur = dst;
 }
 
@@ -92,7 +100,7 @@ static void bind_tex(int unit, u32 offset, int w, int h, bool rgb565, bool linea
 	tx.pitch = w * (rgb565 ? 2 : 4);
 	tx.offset = offset;
 	rsxLoadTexture(context, unit, &tx);
-	rsxTextureControl(context, unit, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+	rsxTextureControl(context, unit, GCM_TRUE, 0 << 8, 0 << 8, GCM_TEXTURE_MAX_ANISO_1);
 	u32 f = linear_filter ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
 	rsxTextureFilter(context, unit, 0, f, f, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
 	rsxTextureWrapMode(context, unit, repeat_u ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
@@ -111,6 +119,7 @@ static void build_globe_mesh()
 	gverts = (GV *)rsxMemalign(128, nv * sizeof(GV));
 	gnidx = LAT * LON * 6;
 	gidx = (u16 *)rsxMemalign(128, gnidx * 2);
+	if (!gverts || !gidx) return;
 	const float d = 3.14159265f / 180.f;
 	for (int i = 0; i <= LAT; i++) {
 		float lat = 90.f - 180.f * i / LAT;
@@ -126,6 +135,7 @@ static void build_globe_mesh()
 		u16 a = i * (LON + 1) + j, b = a + 1, c = a + (LON + 1), e = c + 1;
 		gidx[k++] = a; gidx[k++] = c; gidx[k++] = b; gidx[k++] = b; gidx[k++] = c; gidx[k++] = e;
 	}
+	__sync_synchronize();
 	rsxAddressToOffset(gverts, &gverts_off); rsxAddressToOffset(gidx, &gidx_off);
 }
 
@@ -140,11 +150,17 @@ bool gpu_init(int w, int h)
 	cg_view = rsxVertexProgramGetConst(PGLOBE.vp, "view"); cg_scr = rsxVertexProgramGetConst(PGLOBE.vp, "scr");
 	ug_tex = tex_index(PGLOBE.fp, "tex");
 	rg_log("gpu_init: 2d scr=%p | globe e=%p n=%p v=%p s=%p | tex2d=%d texg=%d", c2d_scr, cg_east, cg_north, cg_view, cg_scr, u2d_tex, ug_tex);
-	for (int i = 0; i < 2; i++) { sverts[i] = (SV *)rsxMemalign(128, MAX_SPRITES * 4 * sizeof(SV)); rsxAddressToOffset(sverts[i], &sverts_off[i]); }
+	for (int i = 0; i < 2; i++) {
+		sverts[i] = (SV *)rsxMemalign(128, MAX_SPRITES * 4 * sizeof(SV));
+		if (sverts[i]) rsxAddressToOffset(sverts[i], &sverts_off[i]);
+	}
 	build_globe_mesh();
-	earth_lo = (u16 *)rsxMemalign(128, 8 * 8 * 2);
-	for (int i = 0; i < 64; i++) earth_lo[i] = 0x0947;
-	rsxAddressToOffset(earth_lo, &earth_lo_off);
+	earth_lo = (u16 *)rsxMemalign(128, 64 * 64 * 2);
+	if (earth_lo) {
+		for (int i = 0; i < 64 * 64; i++) earth_lo[i] = 0x0947;
+		__sync_synchronize();
+		rsxAddressToOffset(earth_lo, &earth_lo_off);
+	}
 	return true;
 }
 
@@ -157,20 +173,31 @@ bool gpu_load_earth(const char *path)
 	fclose(f);
 	rg_log("gpu_load_earth: read %s", ok ? "ok" : "FAILED");
 	if (!ok) { free(buf); return false; }
-	earth_hi = (u16 *)rsxMemalign(128, (size_t)w * h * 2);
-	memcpy(earth_hi, buf, (size_t)w * h * 2);
+	u16 *hi = (u16 *)rsxMemalign(128, (size_t)w * h * 2);
+	if (!hi) { free(buf); rg_log("gpu_load_earth: rsxMemalign hi FAILED"); return false; }
+	memcpy(hi, buf, (size_t)w * h * 2);
+	earth_hi = hi;
 	/* 1024x512 version for zoomed-out views (avoids shimmering without mipmaps) */
 	const int lw = 1024, lh = 512;
 	u16 *lo = (u16 *)malloc(lw * lh * 2);
-	for (int y = 0; y < lh; y++) for (int x = 0; x < lw; x++) {
-		u32 r = 0, g = 0, b = 0;
-		for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { u16 p = buf[(y * 4 + j) * w + x * 4 + i]; r += p >> 11; g += (p >> 5) & 63; b += p & 31; }
-		lo[y * lw + x] = (u16)(((r / 16) << 11) | ((g / 16) << 5) | (b / 16));
+	u16 *lo_rsx = lo ? (u16 *)rsxMemalign(128, lw * lh * 2) : NULL;
+	if (lo && lo_rsx) {
+		for (int y = 0; y < lh; y++) for (int x = 0; x < lw; x++) {
+			u32 r = 0, g = 0, b = 0;
+			for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { u16 p = buf[(y * 4 + j) * w + x * 4 + i]; r += p >> 11; g += (p >> 5) & 63; b += p & 31; }
+			lo[y * lw + x] = (u16)(((r / 16) << 11) | ((g / 16) << 5) | (b / 16));
+		}
+		memcpy(lo_rsx, lo, lw * lh * 2);
+		if (earth_lo) rsxFree(earth_lo);
+		earth_lo = lo_rsx;
+		rsxAddressToOffset(earth_lo, &earth_lo_off);
+	} else {
+		if (lo_rsx) rsxFree(lo_rsx);
+		/* keep 64x64 fallback in earth_lo; force hi-res branch by clearing earth_lo? keep fallback */
 	}
-	earth_lo = (u16 *)rsxMemalign(128, lw * lh * 2);   /* (8x8 fallback is leaked; tiny) */
-	memcpy(earth_lo, lo, lw * lh * 2);
+	__sync_synchronize();
 	free(lo); free(buf);
-	rsxAddressToOffset(earth_hi, &earth_hi_off); rsxAddressToOffset(earth_lo, &earth_lo_off);
+	rsxAddressToOffset(earth_hi, &earth_hi_off);
 	return true;
 }
 
@@ -198,7 +225,7 @@ static void blend_premul(bool on)
 /* sprites batched per texture, in order */
 static void draw_sprites(const Sprite *s, int ns)
 {
-	if (ns <= 0) return;
+	if (ns <= 0 || !s || !sverts[sframe] || !P2D.fucode) return;
 	if (scursor + ns > MAX_SPRITES) ns = MAX_SPRITES - scursor;
 	if (ns <= 0) return;
 	SV *v = sverts[sframe] + scursor * 4; u32 voff = sverts_off[sframe] + scursor * 4 * sizeof(SV);
@@ -216,6 +243,8 @@ static void draw_sprites(const Sprite *s, int ns)
 			o.u = us[c]; o.v = vs[c]; o.r = q.r; o.g = q.g; o.b = q.b; o.a = q.a;
 		}
 	}
+	__sync_synchronize();
+	rsxInvalidateVertexCache(context);
 	rsxLoadVertexProgram(context, P2D.vp, P2D.vucode);
 	float scr[4] = { 2.f / W, 2.f / H, 0, 0 };
 	vparam(P2D.vp, c2d_scr, scr);
@@ -228,13 +257,15 @@ static void draw_sprites(const Sprite *s, int ns)
 	while (start < ns) {
 		int tex = s[start].tex, end = start + 1;
 		while (end < ns && s[end].tex == tex) end++;
-		Tex &t = T[tex];
-		if (t.mem[0]) {
-			rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
-			bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS, false);
-			for (int f = start; f < end; f += 2048) {
-				int cnt = end - f < 2048 ? end - f : 2048;
-				rsxDrawVertexArray(context, GCM_TYPE_QUADS, f * 4, cnt * 4);
+		if (tex >= 0 && tex < TEX_COUNT) {
+			Tex &t = T[tex];
+			if (t.mem[0]) {
+				rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
+				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS, false);
+				for (int f = start; f < end; f += 512) {
+					int cnt = end - f < 512 ? end - f : 512;
+					rsxDrawVertexArray(context, GCM_TYPE_QUADS, f * 4, cnt * 4);
+				}
 			}
 		}
 		start = end;
@@ -262,7 +293,7 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 	float sl = sinf(g.lon * d), cl = cosf(g.lon * d), sp = sinf(g.lat * d), cp = cosf(g.lat * d);
 	float east[4] = { -sl, cl, 0, g.R }, north[4] = { -sp * cl, -sp * sl, cp, 0 }, view[4] = { cp * cl, cp * sl, sp, 0 };
 	float scr[4] = { g.cx, g.cy, 2.f / W, 2.f / H };
-	if (g.show_globe) {
+	if (g.show_globe && gverts && gidx && PGLOBE.fucode) {
 		blend_premul(false);
 		rsxSetDepthTestEnable(context, GCM_TRUE); rsxSetDepthFunc(context, GCM_LESS); rsxSetDepthWriteEnable(context, GCM_TRUE);
 		rsxLoadVertexProgram(context, PGLOBE.vp, PGLOBE.vucode);
@@ -272,9 +303,9 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 		vparam(PGLOBE.vp, cg_scr, scr);
 		rsxLoadFragmentProgramLocation(context, PGLOBE.fp, PGLOBE.foff, GCM_LOCATION_RSX);
 		rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
-		bool hi = g.R * 2.f > 900.f || !earth_lo;
+		bool hi = (g.R * 2.f > 900.f || !earth_lo);
 		if (earth_hi) bind_tex(ug_tex, hi ? earth_hi_off : earth_lo_off, hi ? 4096 : 1024, hi ? 2048 : 512, true, true, true);
-		else bind_tex(ug_tex, earth_lo_off, 8, 8, true, true, true);    /* plain ocean fallback */
+		else if (earth_lo) bind_tex(ug_tex, earth_lo_off, 64, 64, true, true, true);    /* plain ocean fallback */
 		attrs_clear();
 		attr(GCM_VERTEX_ATTRIB_POS, gverts_off, sizeof(GV), 3);
 		attr(GCM_VERTEX_ATTRIB_TEX0, gverts_off + 12, sizeof(GV), 2);

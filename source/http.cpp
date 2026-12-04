@@ -10,6 +10,7 @@
 #define UA "Mozilla/5.0 (PLAYSTATION 3) RadioGardenPS3/1.0"
 
 volatile int g_tls_verify = 1;
+volatile int g_http_abort = 0;
 
 bool http_init()
 {
@@ -41,7 +42,9 @@ static size_t wcb(char *p, size_t sz, size_t n, void *u)
 	if (c->b->n + len + 1 > c->max) return 0;
 	if (c->b->n + len + 1 > c->b->cap) {
 		size_t nc = c->b->cap ? c->b->cap : 65536;
-		while (nc < c->b->n + len + 1) nc *= 2;
+		while (nc < c->b->n + len + 1) nc += nc < (4u << 20) ? nc : (2u << 20);
+		if (nc > c->max) nc = c->max;
+		if (nc < c->b->n + len + 1) return 0;
 		char *nd = (char *)realloc(c->b->d, nc);
 		if (!nd) return 0;
 		c->b->d = nd; c->b->cap = nc;
@@ -51,6 +54,8 @@ static size_t wcb(char *p, size_t sz, size_t n, void *u)
 	c->b->d[c->b->n] = 0;
 	return len;
 }
+
+static int http_progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) { return g_http_abort ? 1 : 0; }
 
 bool http_get(const char *url, Buf *out, size_t max_bytes, char *err, size_t errlen)
 {
@@ -63,6 +68,8 @@ bool http_get(const char *url, Buf *out, size_t max_bytes, char *err, size_t err
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
 	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wcb);
 	curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
+	curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, http_progress);
 	char cerr[CURL_ERROR_SIZE] = {0};
 	curl_easy_setopt(c, CURLOPT_ERRORBUFFER, cerr);
 	rg_log("http_get: perform %s", url);

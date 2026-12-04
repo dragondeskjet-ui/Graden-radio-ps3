@@ -6,6 +6,7 @@
 struct Buf { char *d; size_t n; size_t cap; };
 
 extern volatile int g_tls_verify;           /* 1 = verify certificates */
+extern volatile int g_http_abort;           /* 1 = abort active http_get requests */
 
 bool http_init();
 void http_shutdown();

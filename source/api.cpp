@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "api.h"
 #include "http.h"
@@ -63,7 +65,8 @@ static int scan_places(const char *s, size_t n, Place **out)
 	const char *e = s + n, *p = strstr(s, "\"list\"");
 	if (!p) return 0;
 	while (p < e && *p != '[') p++;
-	if (p >= e) return 0; p++;
+	if (p >= e) return 0;
+	p++;
 	int cap = 16384, k = 0;
 	Place *arr = (Place *)calloc(cap, sizeof(Place)); if (!arr) return 0;
 	for (;;) {
@@ -78,39 +81,68 @@ static int scan_places(const char *s, size_t n, Place **out)
 			if (*p == '}') { p++; break; }
 			if (*p != '"') { p++; continue; }
 			char key[16]; p = rd_str(p, e, key, sizeof key);
-			p = ws(p, e); if (p < e && *p == ':') p++; p = ws(p, e);
+			p = ws(p, e); if (p < e && *p == ':') p++;
+			p = ws(p, e);
 			if (!strcmp(key, "id") && p < e && *p == '"') p = rd_str(p, e, q.id, sizeof q.id);
 			else if (!strcmp(key, "title") && p < e && *p == '"') p = rd_str(p, e, q.title, sizeof q.title);
 			else if (!strcmp(key, "country") && p < e && *p == '"') p = rd_str(p, e, q.country, sizeof q.country);
-			else if (!strcmp(key, "size") && p < e && *p != '"') { double v; p = rd_num(p, e, &v); q.size = v < 1 ? 1 : (v > 65535 ? 65535 : (u16)v); }
+			else if (!strcmp(key, "size") && p < e && *p != '"') { double v; p = rd_num(p, e, &v); q.size = (!isfinite(v) || v < 1) ? 1 : (v > 65535 ? 65535 : (u16)v); }
 			else if (!strcmp(key, "geo") && p < e && *p == '[') {
-				double lo, la; p = ws(p + 1, e); p = rd_num(p, e, &lo); p = ws(p, e); p = rd_num(p, e, &la);
-				q.lon = (float)lo; q.lat = (float)la; geo = true;
-				while (p < e && *p != ']') p++; if (p < e) p++;
+				double lo = 0, la = 0; p = ws(p + 1, e); p = rd_num(p, e, &lo); p = ws(p, e); p = rd_num(p, e, &la);
+				if (isfinite(lo) && isfinite(la) && lo >= -180.0 && lo <= 180.0 && la >= -90.0 && la <= 90.0) {
+					q.lon = (float)lo; q.lat = (float)la; geo = true;
+				}
+				while (p < e && *p != ']') p++;
+				if (p < e) p++;
 			} else p = skip_val(p, e);
 		}
 		if (geo && q.id[0]) k++; else memset(&q, 0, sizeof q);
 		if ((k & 511) == 511) usleep(300);
 	}
+	if (k > 0) { Place *shrunk = (Place *)realloc(arr, (size_t)k * sizeof(Place)); if (shrunk) arr = shrunk; }
 	*out = arr; return k;
 }
 
 /* ---- on-disk cache: first run downloads, later runs are instant ---- */
 #define CACHE_FILE "/dev_hdd0/game/RGDN00001/USRDIR/places.bin"
+#define CACHE_TMP  "/dev_hdd0/game/RGDN00001/USRDIR/places.tmp"
 struct CacheHdr { char magic[4]; u32 count; u32 psize; u32 pad; };
+static bool read_all(int fd, void *dst, size_t n)
+{
+	char *p = (char *)dst; size_t got = 0;
+	while (got < n) { ssize_t r = read(fd, p + got, n - got); if (r <= 0) return false; got += (size_t)r; }
+	return true;
+}
+static bool write_all(int fd, const void *src, size_t n)
+{
+	const char *p = (const char *)src; size_t sent = 0;
+	while (sent < n) { ssize_t w = write(fd, p + sent, n - sent); if (w <= 0) return false; sent += (size_t)w; }
+	return true;
+}
 static bool cache_load()
 {
-	FILE *f = fopen(CACHE_FILE, "rb"); if (!f) return false;
-	CacheHdr h; bool ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "RGP3", 4) && h.psize == sizeof(Place) && h.count > 100 && h.count < 100000;
-	Place *arr = ok ? (Place *)malloc(h.count * sizeof(Place)) : NULL;
-	if (arr && fread(arr, sizeof(Place), h.count, f) == h.count) { free(g_places); g_places = arr; g_nplaces = (int)h.count; fclose(f); return true; }
-	free(arr); fclose(f); return false;
+	int fd = open(CACHE_FILE, O_RDONLY); if (fd < 0) return false;
+	CacheHdr h; bool ok = read_all(fd, &h, sizeof h) && !memcmp(h.magic, "RGP3", 4) && h.psize == sizeof(Place) && h.count > 100 && h.count < 100000;
+	Place *arr = ok ? (Place *)malloc((size_t)h.count * sizeof(Place)) : NULL;
+	if (arr && read_all(fd, arr, (size_t)h.count * sizeof(Place))) {
+		for (u32 i = 0; i < h.count; i++) {
+			if (!isfinite(arr[i].lon) || !isfinite(arr[i].lat)) { arr[i].lon = 0; arr[i].lat = 0; }
+			arr[i].id[sizeof(arr[i].id) - 1] = 0;
+			arr[i].title[sizeof(arr[i].title) - 1] = 0;
+			arr[i].country[sizeof(arr[i].country) - 1] = 0;
+		}
+		free(g_places); g_places = arr; g_nplaces = (int)h.count; close(fd); return true;
+	}
+	free(arr); close(fd); return false;
 }
 static void cache_save()
 {
-	FILE *f = fopen(CACHE_FILE, "wb"); if (!f) return;
+	int fd = open(CACHE_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd < 0) return;
 	CacheHdr h; memcpy(h.magic, "RGP3", 4); h.count = g_nplaces; h.psize = sizeof(Place); h.pad = 0;
-	fwrite(&h, sizeof h, 1, f); fwrite(g_places, sizeof(Place), g_nplaces, f); fclose(f);
+	bool ok = write_all(fd, &h, sizeof h) && write_all(fd, g_places, (size_t)g_nplaces * sizeof(Place));
+	close(fd);
+	if (ok) { unlink(CACHE_FILE); rename(CACHE_TMP, CACHE_FILE); }
+	else unlink(CACHE_TMP);
 }
 
 bool api_load_places(char *err, size_t errlen)
@@ -120,6 +152,7 @@ bool api_load_places(char *err, size_t errlen)
 	rg_log("places: download start");
 	if (!http_get(BASE "/places", &b, 32u << 20, err, errlen)) { rg_log("places: download failed: %s", err); return false; }
 	rg_log("places: downloaded %u bytes", (unsigned)b.n);
+	if (!b.d || b.n == 0) { buf_free(&b); snprintf(err, errlen, "Respuesta vacia (places)"); return false; }
 	b.d[b.n] = 0;
 	Place *arr = NULL; int k = scan_places(b.d, b.n, &arr);
 	buf_free(&b);
@@ -136,6 +169,7 @@ bool api_load_stations(const char *place_id, char *err, size_t errlen)
 	snprintf(url, sizeof url, BASE "/page/%s/channels", place_id);
 	Buf b;
 	if (!http_get(url, &b, 4u << 20, err, errlen)) return false;
+	if (!b.d || b.n == 0) { buf_free(&b); snprintf(err, errlen, "Respuesta vacia (emisoras)"); return false; }
 	JDoc *d = json_parse(b.d, b.n);
 	buf_free(&b);
 	if (!d) { snprintf(err, errlen, "JSON invalido (emisoras)"); return false; }
@@ -156,7 +190,7 @@ bool api_load_stations(const char *place_id, char *err, size_t errlen)
 				snprintf(s.id, sizeof s.id, "%s", slash + 1);
 				cpy(s.name, sizeof s.name, json_get(pg, "title"));
 				cpy(s.sub, sizeof s.sub, json_get(pg, "subtitle"));
-				if (!s.name[0]) snprintf(s.name, sizeof s.name, "%s", s.id);
+				if (!s.name[0]) { strncpy(s.name, s.id, sizeof s.name - 1); s.name[sizeof s.name - 1] = 0; }
 				g_nstations++;
 			}
 		}

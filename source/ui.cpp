@@ -79,7 +79,7 @@ static int lod_min(float zoom) { return zoom < 1.5f ? 40 : zoom < 2.5f ? 25 : zo
 
 int ui_pick(const UiModel *m)
 {
-	if (!g_pl || !m->nplaces) return -1;
+	if (!g_pl || !pvx || !pvy || !pvz || !ord || !m->nplaces) return -1;
 	Basis b = basis(m); float R = globe_R(m), lim = 4.5f * U, best = 1e30f; int hit = -1;
 	int mn = lod_min(m->zoom);
 	for (int oi = 0; oi < g_np; oi++) {
@@ -123,6 +123,9 @@ static void make_atlas()
 	}
 	uvr(UVDISC, 64, 0, 64, 64); uvr(UVGLOW, 128, 0, 64, 64); uvr(UVRING, 192, 0, 64, 64); uvr(UVARC, 0, 64, 64, 64); uvr(UVATM, 64, 64, 128, 128);
 	gpu_upload(TEX_ATLAS, atlas, AT, AT);
+#ifndef HOST_BUILD
+	free(atlas); atlas = NULL;
+#endif
 }
 static unsigned hsh(unsigned x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 static void make_stars()
@@ -143,15 +146,23 @@ static void make_stars()
 
 void ui_set_places(const Place *p, int n)
 {
-	free(pvx); free(pvy); free(pvz);
-	pvx = (float *)malloc(n * 4 + 4); pvy = (float *)malloc(n * 4 + 4); pvz = (float *)malloc(n * 4 + 4);
+	free(pvx); free(pvy); free(pvz); free(ord); free(dotspr);
+	pvx = pvy = pvz = NULL; ord = NULL; dotspr = NULL; g_pl = NULL; g_np = 0;
+	if (!p || n <= 0) return;
+	pvx = (float *)malloc((size_t)n * sizeof(float));
+	pvy = (float *)malloc((size_t)n * sizeof(float));
+	pvz = (float *)malloc((size_t)n * sizeof(float));
+	ord = (int *)malloc((size_t)n * sizeof(int));
+	dotspr = (Sprite *)malloc(sizeof(Sprite) * (2 * MAX_DOTS + 2));
+	if (!pvx || !pvy || !pvz || !ord || !dotspr) {
+		free(pvx); free(pvy); free(pvz); free(ord); free(dotspr);
+		pvx = pvy = pvz = NULL; ord = NULL; dotspr = NULL;
+		return;
+	}
 	const float d = 0.0174533f;
-	for (int i = 0; i < n; i++) { float la = p[i].lat * d, lo = p[i].lon * d; pvx[i] = cosf(la) * cosf(lo); pvy[i] = cosf(la) * sinf(lo); pvz[i] = sinf(la); }
+	for (int i = 0; i < n; i++) { float la = p[i].lat * d, lo = p[i].lon * d; pvx[i] = cosf(la) * cosf(lo); pvy[i] = cosf(la) * sinf(lo); pvz[i] = sinf(la); ord[i] = i; }
 	g_pl = p; g_np = n;
-	free(ord); ord = (int *)malloc(sizeof(int) * (n + 1));
-	for (int i = 0; i < n; i++) ord[i] = i;
 	sort_src = p; qsort(ord, n, sizeof(int), cmp_ord);
-	free(dotspr); dotspr = (Sprite *)malloc(sizeof(Sprite) * (2 * MAX_DOTS + 2));
 }
 
 /* ---------------- widgets ---------------- */
@@ -562,8 +573,8 @@ void ui_init(unsigned w, unsigned h)
 	CH = 17 * U; CY = H - CH - 3 * U; PH = CY - 2 * U - PY;
 	HDR_H = 14 * U;
 	VCX = PX + PW + (W - PX - PW) / 2.f; VCY = H / 2.f;
-	HUD_W = W / 2; HUD_H = gfx_line_h(F_SMALL) + 2 * U + 8; hudbuf = (u32 *)malloc((size_t)HUD_W * HUD_H * 4);
-	TOAST_W = W / 2; TOAST_H = gfx_line_h(F_BODY) + 2 * U + 10; toastbuf = (u32 *)malloc((size_t)TOAST_W * TOAST_H * 4);
+	HUD_W = ((W / 2) + 15) & ~15; HUD_H = gfx_line_h(F_SMALL) + 2 * U + 8; hudbuf = (u32 *)malloc((size_t)HUD_W * HUD_H * 4);
+	TOAST_W = ((W / 2) + 15) & ~15; TOAST_H = gfx_line_h(F_BODY) + 2 * U + 10; toastbuf = (u32 *)malloc((size_t)TOAST_W * TOAST_H * 4);
 	make_atlas(); make_stars();
 }
 
@@ -619,7 +630,7 @@ void ui_frame(UiModel *m)
 	RG_STAGE(13);
 	/* station dots: projected on the PPU (cheap with precomputed unit vectors), drawn as GPU sprites */
 	int nd = 0;
-	if (g_pl && dotspr && m->nplaces) {
+	if (g_pl && pvx && pvy && pvz && ord && dotspr && m->nplaces) {
 		Basis b = basis(m);
 		float ds = (m->zoom < 2 ? 0.9f : (m->zoom < 8 ? 1.25f : 1.8f)) * (U / 8.f);
 		int mn = lod_min(m->zoom), shown = 0;

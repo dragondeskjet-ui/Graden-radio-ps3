@@ -85,7 +85,8 @@ static double parse_num(const char *s)
 		while (*s >= '0' && *s <= '9' && ev < 1000) ev = ev * 10 + (*s++ - '0');
 		e += es * ev;
 	}
-	if (e > 300) e = 300; if (e < -300) e = -300;
+	if (e > 300) e = 300;
+	if (e < -300) e = -300;
 	double p10 = 1; for (int i = e < 0 ? -e : e; i > 0; i--) p10 *= 10;
 	return sign * (e < 0 ? v / p10 : v * p10);
 }

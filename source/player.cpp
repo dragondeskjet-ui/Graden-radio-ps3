@@ -98,6 +98,7 @@ static inline void pcm_push(float l, float r)
 
 static inline void emit_frame(double l, double r, unsigned rate)
 {
+	if (rate < 4000 || rate > 192000) return;
 	const double step = (double)rate / OUT_RATE;
 	while (rs_phase < 1.0) {
 		pcm_push((float)(rs_l + (l - rs_l) * rs_phase), (float)(rs_r + (r - rs_r) * rs_phase));
@@ -130,7 +131,7 @@ static void dec_mp3(unsigned char *in, size_t have)
 	mad_stream st; mad_frame fr; mad_synth sy;
 	mad_stream_init(&st); mad_frame_init(&fr); mad_synth_init(&sy);
 	const double k = 1.0 / (double)(1L << MAD_F_FRACBITS);
-	int ok_frames = 0, errs = 0;
+	int ok_frames = 0, errs = 0, consec_errs = 0;
 	while (!s_stop) {
 		have = fill(in, have, INBUF);
 		if (have == 0) break;
@@ -138,20 +139,29 @@ static void dec_mp3(unsigned char *in, size_t have)
 		st.error = MAD_ERROR_NONE;
 		for (;;) {
 			if (mad_frame_decode(&fr, &st)) {
-				if (MAD_RECOVERABLE(st.error)) { errs++; continue; }
+				if (MAD_RECOVERABLE(st.error)) {
+					errs++;
+					if ((++consec_errs & 63) == 0) usleep(2000);
+					if (consec_errs > 4000) break;
+					continue;
+				}
 				break;
 			}
+			consec_errs = 0;
 			mad_synth_frame(&sy, &fr);
 			if (ok_frames++ == 0) set_playing_msg();
-			for (unsigned i = 0; i < sy.pcm.length && !s_stop; i++) {
-				double l = sy.pcm.samples[0][i] * k;
-				double r = sy.pcm.channels > 1 ? sy.pcm.samples[1][i] * k : l;
-				emit_frame(l, r, fr.header.samplerate);
+			if (fr.header.samplerate > 0) {
+				for (unsigned i = 0; i < sy.pcm.length && !s_stop; i++) {
+					double l = sy.pcm.samples[0][i] * k;
+					double r = sy.pcm.channels > 1 ? sy.pcm.samples[1][i] * k : l;
+					emit_frame(l, r, fr.header.samplerate);
+				}
 			}
 		}
+		if (consec_errs > 4000) { fail("Stream MP3 dañado"); break; }
 		size_t rem = st.next_frame ? (size_t)(st.bufend - st.next_frame) : 0;
 		if (rem == have) { if (s_net_done && (net_w - net_r) == 0) break; rem = rem > 1 ? rem - 1 : 0; memmove(in, in + (have - rem), rem); }
-		else memmove(in, st.next_frame, rem);
+		else if (rem > 0 && st.next_frame) memmove(in, st.next_frame, rem);
 		have = rem;
 		if (ok_frames == 0 && errs > 2000) { fail("No es un stream MP3 valido"); break; }
 	}
@@ -169,6 +179,7 @@ static size_t adts_sync(unsigned char *in, size_t have)
 static void dec_aac(unsigned char *in, size_t have)
 {
 	NeAACDecHandle h = NeAACDecOpen();
+	if (!h) { fail("AAC: sin memoria"); return; }
 	NeAACDecConfigurationPtr cfg = NeAACDecGetCurrentConfiguration(h);
 	cfg->outputFormat = FAAD_FMT_FLOAT;
 	cfg->downMatrix = 1;
@@ -176,23 +187,26 @@ static void dec_aac(unsigned char *in, size_t have)
 	have = adts_sync(in, fill(in, have, INBUF));
 	unsigned long sr = 0; unsigned char ch = 0;
 	long used = NeAACDecInit(h, in, have, &sr, &ch);
-	if (used < 0) { fail("AAC: no se pudo iniciar el decodificador"); NeAACDecClose(h); return; }
+	if (used < 0 || (size_t)used > have) { fail("AAC: no se pudo iniciar el decodificador"); NeAACDecClose(h); return; }
 	memmove(in, in + used, have - used); have -= used;
-	int ok_frames = 0, errs = 0;
+	int ok_frames = 0, errs = 0, consec_errs = 0;
 	while (!s_stop) {
 		if (have < 8192) have = fill(in, have, INBUF);
 		if (have < 8) break;
 		NeAACDecFrameInfo fi;
 		float *out = (float *)NeAACDecDecode(h, &fi, in, have);
 		if (fi.error) {
-			if (++errs > 500 && ok_frames == 0) { char m[96]; snprintf(m, sizeof m, "AAC: %s", NeAACDecGetErrorMessage(fi.error)); fail(m); break; }
+			errs++; consec_errs++;
+			if ((ok_frames == 0 && errs > 500) || consec_errs > 2000) { char m[96]; snprintf(m, sizeof m, "AAC: %s", NeAACDecGetErrorMessage(fi.error)); fail(m); break; }
+			if ((consec_errs & 31) == 0) usleep(2000);
 			memmove(in, in + 1, have - 1); have = adts_sync(in, have - 1);
 			continue;
 		}
+		consec_errs = 0;
 		size_t c = fi.bytesconsumed > have ? have : fi.bytesconsumed;
 		if (c == 0 && fi.samples == 0) { if (s_net_done && (net_w - net_r) == 0) break; memmove(in, in + 1, have - 1); have--; continue; }
 		memmove(in, in + c, have - c); have -= c;
-		if (out && fi.samples > 0 && fi.channels > 0) {
+		if (out && fi.samples > 0 && fi.channels > 0 && fi.samplerate > 0) {
 			if (ok_frames++ == 0) set_playing_msg();
 			unsigned frames = fi.samples / fi.channels;
 			for (unsigned i = 0; i < frames && !s_stop; i++) {
@@ -232,7 +246,7 @@ static void dec_ogg(unsigned char *in, size_t have)
 		if (n == 0) break;
 		if (n < 0) { if (n == OV_EINVAL || n == OV_EBADLINK) break; continue; }
 		vorbis_info *vi = ov_info(&vf, -1);
-		if (!vi) break;
+		if (!vi || vi->rate <= 0) break;
 		if (ok++ == 0) set_playing_msg();
 		for (long i = 0; i < n && !s_stop; i++) {
 			double l = p[0][i], r = vi->channels > 1 ? p[1][i] : l;
@@ -288,6 +302,7 @@ static void ts_packet(Ts *t, const unsigned char *p)
 	if (off >= 188) return;
 	if (pid == 0 && pusi) {                       /* PAT */
 		int o = off + 1 + p[off];
+		if (o + 8 > 188) return;
 		int len = ((p[o + 1] & 0x0F) << 8) | p[o + 2];
 		for (int i = o + 8; i + 4 <= o + 3 + len - 4 && i + 4 <= 188; i += 4) {
 			int prog = (p[i] << 8) | p[i + 1];
@@ -297,6 +312,7 @@ static void ts_packet(Ts *t, const unsigned char *p)
 	}
 	if (pid == t->pmt_pid && pusi && t->apid < 0) { /* PMT */
 		int o = off + 1 + p[off];
+		if (o + 12 > 188) return;
 		int len = ((p[o + 1] & 0x0F) << 8) | p[o + 2];
 		int pil = ((p[o + 10] & 0x0F) << 8) | p[o + 11];
 		int end = o + 3 + len - 4; if (end > 188) end = 188;
@@ -433,8 +449,8 @@ static int parse_playlist(char *txt, const char *base, char *out, size_t n)
 {
 	if (strstr(txt, "#EXT-X-STREAM-INF")) {
 		/* master: choose lowest BANDWIDTH variant (radio usually audio-only) */
-		long best = -1; char *line = strtok(txt, "\n"); int want = 0; long bw = 0;
-		for (; line; line = strtok(NULL, "\n")) {
+		long best = -1; char *sp = NULL, *line = strtok_r(txt, "\n", &sp); int want = 0; long bw = 0;
+		for (; line; line = strtok_r(NULL, "\n", &sp)) {
 			char *l = trim(line);
 			if (!strncmp(l, "#EXT-X-STREAM-INF", 17)) { want = 1; char *b = strstr(l, "BANDWIDTH="); bw = b ? atol(b + 10) : 0; continue; }
 			if (want && *l && *l != '#') { if (best < 0 || bw < best) { best = bw; resolve(base, l, out, n); } want = 0; }
@@ -442,7 +458,8 @@ static int parse_playlist(char *txt, const char *base, char *out, size_t n)
 		return best >= 0 ? 3 : 0;
 	}
 	if (strstr(txt, "#EXTINF") && (strstr(txt, "#EXT-X-TARGETDURATION") || strstr(txt, "#EXT-X-MEDIA-SEQUENCE"))) { snprintf(out, n, "%s", base); return 2; }
-	for (char *line = strtok(txt, "\n"); line; line = strtok(NULL, "\n")) {
+	char *sp = NULL;
+	for (char *line = strtok_r(txt, "\n", &sp); line; line = strtok_r(NULL, "\n", &sp)) {
 		char *l = trim(line);
 		if (!strncasecmp(l, "File", 4)) { char *eq = strchr(l, '='); if (eq) { resolve(base, trim(eq + 1), out, n); return 1; } }
 		if (*l && *l != '#' && *l != '[' && strstr(l, "://")) { snprintf(out, n, "%s", l); return 1; }
@@ -470,10 +487,11 @@ static void run_hls(const char *media_url)
 		long long seq = 0; int target = 6; bool endlist = strstr(txt, "#EXT-X-ENDLIST") != NULL;
 		char *m = strstr(txt, "#EXT-X-MEDIA-SEQUENCE:"); if (m) seq = atoll(m + 22);
 		char *t = strstr(txt, "#EXT-X-TARGETDURATION:"); if (t) target = atoi(t + 22);
-		if (target < 1) target = 1; if (target > 30) target = 30;
+		if (target < 1) target = 1;
+		if (target > 30) target = 30;
 		/* collect segment URIs */
-		char *segs[256]; int ns = 0;
-		for (char *line = strtok(txt, "\n"); line && ns < 256; line = strtok(NULL, "\n")) { char *l = trim(line); if (*l && *l != '#') segs[ns++] = l; }
+		char *segs[256]; int ns = 0; char *sp = NULL;
+		for (char *line = strtok_r(txt, "\n", &sp); line && ns < 256; line = strtok_r(NULL, "\n", &sp)) { char *l = trim(line); if (*l && *l != '#') segs[ns++] = l; }
 		int start = 0;
 		if (last_seq < 0) start = ns > 3 ? ns - 3 : 0;           /* begin near live edge */
 		int fetched = 0;
@@ -514,7 +532,7 @@ static void net_thread(void *arg)
 			fail("Lista de reproduccion vacia o no soportada");
 			break;
 		}
-		if (rc != CURLE_OK) { char m[128]; snprintf(m, sizeof m, "%s", cerr[0] ? cerr : curl_easy_strerror(rc)); fail(m); }
+		if (rc != CURLE_OK) { char m[128]; snprintf(m, sizeof m, "%.127s", cerr[0] ? cerr : curl_easy_strerror(rc)); fail(m); }
 		else if (code >= 400) { char m[64]; snprintf(m, sizeof m, "HTTP %ld", code); fail(m); }
 		break;
 	}
@@ -526,7 +544,7 @@ static void net_thread(void *arg)
 static audioPortConfig acfg;
 static u32 aport;
 static sys_ppu_thread_t th_net, th_dec, th_audio;
-static int net_started = 0, dec_started = 0;
+static int net_started = 0, dec_started = 0, audio_inited = 0, port_opened = 0, audio_started = 0;
 
 static void fill_block(u32 blk)
 {
@@ -571,6 +589,7 @@ bool player_init()
 	pcm = (float *)malloc(sizeof(float) * 2 * PCM_FRAMES);
 	if (!net_ring || !pcm) return false;
 	if (audioInit() != 0) return false;
+	audio_inited = 1;
 	audioPortParam prm;
 	memset(&prm, 0, sizeof prm);
 	prm.numChannels = AUDIO_PORT_2CH;
@@ -578,10 +597,13 @@ bool player_init()
 	prm.attrib = 0;
 	prm.level = 1.0f;
 	if (audioPortOpen(&prm, &aport) != 0) return false;
-	if (audioGetPortConfig(aport, &acfg) != 0) return false;
+	port_opened = 1;
+	if (audioGetPortConfig(aport, &acfg) != 0 || acfg.numBlocks == 0) return false;
 	memset((void *)(u64)acfg.audioDataStart, 0, acfg.portSize);
 	if (audioPortStart(aport) != 0) return false;
-	return sysThreadCreate(&th_audio, audio_thread, NULL, 900, 0x10000, THREAD_JOINABLE, (char *)"rg_audio") == 0;
+	if (sysThreadCreate(&th_audio, audio_thread, NULL, 900, 0x10000, THREAD_JOINABLE, (char *)"rg_audio") != 0) return false;
+	audio_started = 1;
+	return true;
 }
 
 void player_stop()
@@ -617,6 +639,7 @@ void player_shutdown()
 {
 	player_stop();
 	s_quit = 1;
-	u64 r; sysThreadJoin(th_audio, &r);
-	audioPortStop(aport); audioPortClose(aport); audioQuit();
+	if (audio_started) { u64 r = 0; sysThreadJoin(th_audio, &r); audio_started = 0; }
+	if (port_opened) { audioPortStop(aport); audioPortClose(aport); port_opened = 0; }
+	if (audio_inited) { audioQuit(); audio_inited = 0; }
 }

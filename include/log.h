@@ -7,5 +7,6 @@ void rg_log_reset();
 extern volatile int rg_stage;
 extern volatile unsigned rg_wd_frame;
 void rg_watchdog_start();
+void rg_watchdog_stop();
 #define RG_STAGE(n) (rg_stage = (n))
 #endif
