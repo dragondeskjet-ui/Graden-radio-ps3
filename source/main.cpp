@@ -32,7 +32,7 @@ SYS_PROCESS_PARAM(1001, 0x100000);
 
 static volatile int running = 1;
 extern "C" {
-static void program_exit_callback() { sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0); gcmSetWaitFlip(context); rsxFinish(context, 1); }
+static void program_exit_callback() { sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0); rsx_finish(); }
 static void sysutil_exit_callback(u64 status, u64, void *) { if (status == SYSUTIL_EXIT_GAME) running = 0; }
 }
 

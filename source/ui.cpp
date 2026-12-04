@@ -130,16 +130,15 @@ static void make_atlas()
 static unsigned hsh(unsigned x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 static void make_stars()
 {
-	int sw = W / 2 > 1 ? W / 2 : W, sh = H / 2 > 1 ? H / 2 : H;
-	stars = (u32 *)malloc((size_t)sw * sh * 4);
-	for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++) {
+	stars = (u32 *)malloc((size_t)W * H * 4);
+	for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
 		/* faint vertical gradient + sparse stars */
-		u32 c = mixc(0x02040A, 0x060D1C, (float)y / sh);
+		u32 c = mixc(0x02040A, 0x060D1C, (float)y / H);
 		unsigned h = hsh(x * 7919u + y * 104729u);
-		if ((h & 2047) < 4) c = mixc(c, 0xDDE6FF, ((h >> 11) & 255) / 255.f);
-		stars[y * sw + x] = 0xFF000000u | c;
+		if ((h & 2047) < 3) c = mixc(c, 0xDDE6FF, ((h >> 11) & 255) / 255.f);
+		stars[y * W + x] = 0xFF000000u | c;
 	}
-	gpu_upload(TEX_STARS, stars, sw, sh);
+	gpu_upload(TEX_STARS, stars, W, H);
 #ifndef HOST_BUILD
 	free(stars); stars = NULL;
 #endif

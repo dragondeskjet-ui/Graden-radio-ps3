@@ -21,7 +21,7 @@ static Prog P2D, PGLOBE;
 static rsxProgramConst *c2d_scr, *cg_east, *cg_north, *cg_view, *cg_scr;
 static int u2d_tex, ug_tex;
 
-struct Tex { u32 *mem[2]; u32 off[2]; int w, h, cur, fmt; bool dbl; };
+struct Tex { u32 *mem[FRAME_BUFFER_COUNT]; u32 off[FRAME_BUFFER_COUNT]; int w, h, cur, fmt; bool dbl; };
 static Tex T[TEX_COUNT];
 static u16 *earth_hi, *earth_lo; static u32 earth_hi_off, earth_lo_off;
 static int W, H;
@@ -33,7 +33,7 @@ static GV *gverts; static u16 *gidx; static u32 gverts_off, gidx_off; static int
 struct SV { float x, y, u, v, r, g, b, a; };
 #define MAX_SPRITES 8192
 #define MAX_QUAD_BATCH 1024
-static SV *sverts[2]; static u32 sverts_off[2]; static int sframe = 0, scursor = 0;
+static SV *sverts[FRAME_BUFFER_COUNT]; static u32 sverts_off[FRAME_BUFFER_COUNT]; static int sframe = 0, scursor = 0;
 static u16 *qidx; static u32 qidx_off;
 static int cur_prog = 0;
 
@@ -54,17 +54,21 @@ static void load_prog(Prog &p, const void *vpo, const void *fpo)
 static void tex_alloc(int slot, int w, int h, bool dbl)
 {
 	Tex &t = T[slot]; t.w = w; t.h = h; t.dbl = dbl; t.cur = 0;
-	for (int i = 0; i < (dbl ? 2 : 1); i++) {
+	int nbuf = dbl ? FRAME_BUFFER_COUNT : 1;
+	for (int i = 0; i < nbuf; i++) {
 		t.mem[i] = (u32 *)rsxMemalign(128, (size_t)w * h * 4);
 		if (!t.mem[i]) {
-			if (i == 1 && t.mem[0]) { rsxFree(t.mem[0]); t.mem[0] = NULL; }
-			t.mem[1] = NULL; return;
+			for (int k = 0; k < i; k++) { rsxFree(t.mem[k]); t.mem[k] = NULL; }
+			for (int k = i; k < FRAME_BUFFER_COUNT; k++) t.mem[k] = NULL;
+			return;
 		}
 		memset(t.mem[i], 0, (size_t)w * h * 4);
 		rsxAddressToOffset(t.mem[i], &t.off[i]);
 	}
 	__sync_synchronize();
-	if (!dbl) { t.mem[1] = t.mem[0]; t.off[1] = t.off[0]; }
+	if (!dbl) {
+		for (int i = 1; i < FRAME_BUFFER_COUNT; i++) { t.mem[i] = t.mem[0]; t.off[i] = t.off[0]; }
+	}
 }
 
 void gpu_upload(int slot, const u32 *argb, int w, int h)
@@ -72,10 +76,14 @@ void gpu_upload(int slot, const u32 *argb, int w, int h)
 	if (slot < 0 || slot >= TEX_COUNT || !argb || w <= 0 || h <= 0) return;
 	Tex &t = T[slot];
 	if (!t.mem[0] || w != t.w || h != t.h) {
-		if (t.mem[0]) { rsxFree(t.mem[0]); if (t.dbl && t.mem[1]) rsxFree(t.mem[1]); t.mem[0] = t.mem[1] = NULL; }
+		if (t.mem[0]) {
+			int nbuf = t.dbl ? FRAME_BUFFER_COUNT : 1;
+			for (int i = 0; i < nbuf; i++) if (t.mem[i]) rsxFree(t.mem[i]);
+			for (int i = 0; i < FRAME_BUFFER_COUNT; i++) t.mem[i] = NULL;
+		}
 		tex_alloc(slot, w, h, slot == TEX_UI || slot == TEX_HUD || slot == TEX_TOAST || slot == TEX_HINT);
 	}
-	int dst = t.dbl ? t.cur ^ 1 : 0;
+	int dst = t.dbl ? (t.cur + 1) % FRAME_BUFFER_COUNT : 0;
 	if (!t.mem[dst]) return;
 	memcpy(t.mem[dst], argb, (size_t)w * h * 4);
 	__sync_synchronize();
@@ -171,7 +179,7 @@ bool gpu_init(int w, int h)
 	rg_log("gpu_init: 2d scr=%p | globe e=%p n=%p v=%p s=%p | tex2d=%d texg=%d | cb=%u",
 	       c2d_scr, cg_east, cg_north, cg_view, cg_scr, u2d_tex, ug_tex,
 	       context ? (u32)((char *)context->end - (char *)context->begin) : 0);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < FRAME_BUFFER_COUNT; i++) {
 		sverts[i] = (SV *)rsxMemalign(128, MAX_SPRITES * 4 * sizeof(SV));
 		if (sverts[i]) rsxAddressToOffset(sverts[i], &sverts_off[i]);
 	}
@@ -277,7 +285,8 @@ static void draw_sprites(const Sprite *s, int ns)
 	if (tex >= 0 && tex < TEX_COUNT) {
 			Tex &t = T[tex];
 			if (t.mem[0]) {
-				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS || tex == TEX_STARS, false);
+				rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
+				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS, false);
 				for (int f = start; f < end; f += MAX_QUAD_BATCH) {
 					int cnt = end - f < MAX_QUAD_BATCH ? end - f : MAX_QUAD_BATCH;
 					u32 boff = voff + (u32)f * 4 * sizeof(SV);
@@ -294,19 +303,18 @@ static void draw_sprites(const Sprite *s, int ns)
 
 void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots, int ndots, const Sprite *s, int ns)
 {
-	sframe ^= 1; scursor = 0; cur_prog = 0;
+	sframe = (sframe + 1) % FRAME_BUFFER_COUNT; scursor = 0; cur_prog = 0;
 	set_env();
+	rsxSetClearColor(context, 0x03060D);
 	rsxSetClearDepthStencil(context, 0xffff);
-	rsxClearSurface(context, GCM_CLEAR_Z);
+	rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_Z);
 	rsxSetDepthTestEnable(context, GCM_FALSE);
 	rsxSetDepthWriteEnable(context, GCM_FALSE);
-	rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
+	blend_premul(true);
 	rsxInvalidateVertexCache(context);
 
-	/* 1. background: stars (opaque, no blend) + atmosphere glow (blended) */
-	if (nbg > 0) { blend_premul(false); draw_sprites(bg, 1); }
-	blend_premul(true);
-	if (nbg > 1) draw_sprites(bg + 1, nbg - 1);
+	/* 1. background: stars + atmosphere glow */
+	draw_sprites(bg, nbg);
 
 	RG_STAGE(20);
 	/* 2. globe */

@@ -50,7 +50,6 @@ void rg_log(const char *fmt, ...)
 	if (sysLv2FsOpen(LOG_FILE, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, 0666, NULL, 0) == 0) {
 		u64 wr = 0;
 		sysLv2FsWrite(fd, buf, (u64)pos, &wr);
-		sysLv2FsFsync(fd);
 		sysLv2FsClose(fd);
 	}
 	if (mtx_ok) sysMutexUnlock(mtx);
