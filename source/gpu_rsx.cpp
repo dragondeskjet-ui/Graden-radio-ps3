@@ -29,10 +29,13 @@ static int W, H;
 /* globe mesh */
 struct GV { float x, y, z, u, v; };
 static GV *gverts; static u16 *gidx; static u32 gverts_off, gidx_off; static int gnidx;
-/* sprites (double buffered) */
+/* sprites (double buffered, drawn with indexed triangles) */
 struct SV { float x, y, u, v, r, g, b, a; };
 #define MAX_SPRITES 24576
+#define MAX_QUAD_BATCH 1024
 static SV *sverts[2]; static u32 sverts_off[2]; static int sframe = 0, scursor = 0;
+static u16 *qidx; static u32 qidx_off;
+static int cur_prog = 0;
 
 static void load_prog(Prog &p, const void *vpo, const void *fpo)
 {
@@ -114,7 +117,7 @@ static void attrs_clear() { for (int a = 0; a < 16; a++) attr_off(a); }
 
 static void build_globe_mesh()
 {
-	const int LAT = 64, LON = 128;
+	const int LAT = 36, LON = 72;
 	int nv = (LAT + 1) * (LON + 1);
 	gverts = (GV *)rsxMemalign(128, nv * sizeof(GV));
 	gnidx = LAT * LON * 6;
@@ -154,6 +157,17 @@ bool gpu_init(int w, int h)
 		sverts[i] = (SV *)rsxMemalign(128, MAX_SPRITES * 4 * sizeof(SV));
 		if (sverts[i]) rsxAddressToOffset(sverts[i], &sverts_off[i]);
 	}
+	qidx = (u16 *)rsxMemalign(128, MAX_QUAD_BATCH * 6 * sizeof(u16));
+	if (qidx) {
+		for (int i = 0; i < MAX_QUAD_BATCH; i++) {
+			u16 b = (u16)(i * 4);
+			qidx[i * 6 + 0] = b + 0; qidx[i * 6 + 1] = b + 1; qidx[i * 6 + 2] = b + 2;
+			qidx[i * 6 + 3] = b + 0; qidx[i * 6 + 4] = b + 2; qidx[i * 6 + 5] = b + 3;
+		}
+		__sync_synchronize();
+		rsxAddressToOffset(qidx, &qidx_off);
+	}
+	attrs_clear();
 	build_globe_mesh();
 	earth_lo = (u16 *)rsxMemalign(128, 64 * 64 * 2);
 	if (earth_lo) {
@@ -225,7 +239,7 @@ static void blend_premul(bool on)
 /* sprites batched per texture, in order */
 static void draw_sprites(const Sprite *s, int ns)
 {
-	if (ns <= 0 || !s || !sverts[sframe] || !P2D.fucode) return;
+	if (ns <= 0 || !s || !sverts[sframe] || !qidx || !P2D.fucode) return;
 	if (scursor + ns > MAX_SPRITES) ns = MAX_SPRITES - scursor;
 	if (ns <= 0) return;
 	SV *v = sverts[sframe] + scursor * 4; u32 voff = sverts_off[sframe] + scursor * 4 * sizeof(SV);
@@ -245,14 +259,13 @@ static void draw_sprites(const Sprite *s, int ns)
 	}
 	__sync_synchronize();
 	rsxInvalidateVertexCache(context);
-	rsxLoadVertexProgram(context, P2D.vp, P2D.vucode);
-	float scr[4] = { 2.f / W, 2.f / H, 0, 0 };
-	vparam(P2D.vp, c2d_scr, scr);
-	rsxLoadFragmentProgramLocation(context, P2D.fp, P2D.foff, GCM_LOCATION_RSX);
-	attrs_clear();
-	attr(GCM_VERTEX_ATTRIB_POS, voff, sizeof(SV), 2);
-	attr(GCM_VERTEX_ATTRIB_TEX0, voff + 8, sizeof(SV), 2);
-	attr(GCM_VERTEX_ATTRIB_COLOR0, voff + 16, sizeof(SV), 4);
+	if (cur_prog != 1) {
+		rsxLoadVertexProgram(context, P2D.vp, P2D.vucode);
+		float scr[4] = { 2.f / W, 2.f / H, 0, 0 };
+		vparam(P2D.vp, c2d_scr, scr);
+		rsxLoadFragmentProgramLocation(context, P2D.fp, P2D.foff, GCM_LOCATION_RSX);
+		cur_prog = 1;
+	}
 	int start = 0;
 	while (start < ns) {
 		int tex = s[start].tex, end = start + 1;
@@ -262,9 +275,13 @@ static void draw_sprites(const Sprite *s, int ns)
 			if (t.mem[0]) {
 				rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
 				bind_tex(u2d_tex, t.off[t.cur], t.w, t.h, false, tex == TEX_ATLAS, false);
-				for (int f = start; f < end; f += 512) {
-					int cnt = end - f < 512 ? end - f : 512;
-					rsxDrawVertexArray(context, GCM_TYPE_QUADS, f * 4, cnt * 4);
+				for (int f = start; f < end; f += MAX_QUAD_BATCH) {
+					int cnt = end - f < MAX_QUAD_BATCH ? end - f : MAX_QUAD_BATCH;
+					u32 boff = voff + (u32)f * 4 * sizeof(SV);
+					attr(GCM_VERTEX_ATTRIB_POS, boff, sizeof(SV), 2);
+					attr(GCM_VERTEX_ATTRIB_TEX0, boff + 8, sizeof(SV), 2);
+					attr(GCM_VERTEX_ATTRIB_COLOR0, boff + 16, sizeof(SV), 4);
+					rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, qidx_off, cnt * 6, GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
 				}
 			}
 		}
@@ -274,11 +291,11 @@ static void draw_sprites(const Sprite *s, int ns)
 
 void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots, int ndots, const Sprite *s, int ns)
 {
-	sframe ^= 1; scursor = 0;
+	sframe ^= 1; scursor = 0; cur_prog = 0;
 	set_env();
 	rsxSetClearColor(context, 0x03060D);
 	rsxSetClearDepthStencil(context, 0xffff);
-	rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_S | GCM_CLEAR_Z);
+	rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_Z);
 	rsxSetDepthTestEnable(context, GCM_FALSE);
 	rsxSetDepthWriteEnable(context, GCM_FALSE);
 	blend_premul(true);
@@ -302,11 +319,12 @@ void gpu_frame(const GlobeView &g, const Sprite *bg, int nbg, const Sprite *dots
 		vparam(PGLOBE.vp, cg_view, view);
 		vparam(PGLOBE.vp, cg_scr, scr);
 		rsxLoadFragmentProgramLocation(context, PGLOBE.fp, PGLOBE.foff, GCM_LOCATION_RSX);
+		cur_prog = 2;
 		rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
 		bool hi = (g.R * 2.f > 900.f || !earth_lo);
 		if (earth_hi) bind_tex(ug_tex, hi ? earth_hi_off : earth_lo_off, hi ? 4096 : 1024, hi ? 2048 : 512, true, true, true);
 		else if (earth_lo) bind_tex(ug_tex, earth_lo_off, 64, 64, true, true, true);    /* plain ocean fallback */
-		attrs_clear();
+		attr_off(GCM_VERTEX_ATTRIB_COLOR0);
 		attr(GCM_VERTEX_ATTRIB_POS, gverts_off, sizeof(GV), 3);
 		attr(GCM_VERTEX_ATTRIB_TEX0, gverts_off + 12, sizeof(GV), 2);
 		rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, gidx_off, gnidx, GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);

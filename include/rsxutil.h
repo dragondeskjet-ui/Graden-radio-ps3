@@ -4,7 +4,7 @@
 #include <ppu-types.h>
 #include <rsx/rsx.h>
 
-#define CB_SIZE		0x100000
+#define CB_SIZE		0x200000
 #define HOST_SIZE	(8*1024*1024)
 
 extern gcmContextData *context;

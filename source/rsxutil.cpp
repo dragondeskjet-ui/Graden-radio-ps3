@@ -8,6 +8,7 @@
 #include <sysutil/video.h>
 
 #include "rsxutil.h"
+#include "log.h"
 
 #define GCM_LABEL_INDEX		255
 
@@ -131,8 +132,14 @@ void init_screen(void *host_addr,u32 size)
 
 void waitflip()
 {
-	while(gcmGetFlipStatus()!=0)
+	int spins = 0;
+	while(gcmGetFlipStatus()!=0) {
 		usleep(200);
+		if (++spins == 5000) {
+			u32 used = context ? (u32)((char *)context->current - (char *)context->begin) : 0;
+			rg_log("waitflip >1s: status=%d curr_fb=%u fifo=%u", gcmGetFlipStatus(), curr_fb, used);
+		}
+	}
 	gcmResetFlipStatus();
 }
 
@@ -141,7 +148,8 @@ void flip()
 	if(!first_fb) waitflip();
 	else gcmResetFlipStatus();
 
-	gcmSetFlip(context,curr_fb);
+	s32 rc = gcmSetFlip(context,curr_fb);
+	if (rc != 0) rg_log("gcmSetFlip err=%d fb=%u", rc, curr_fb);
 	rsxFlushBuffer(context);
 
 	gcmSetWaitFlip(context);
